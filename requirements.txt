@@ -1,0 +1,14 @@
+# Core (everything except the dashboard/analytics UI runs on just these)
+numpy
+scipy
+scikit-learn
+pandas
+matplotlib
+
+# Dashboard replay + analytics app
+websockets
+streamlit
+plotly
+
+# Hardware bring-up (serial calibration capture)
+pyserial
