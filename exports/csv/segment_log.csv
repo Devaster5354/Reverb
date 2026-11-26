@@ -1,0 +1,8 @@
+segment,true_class,seconds,majority_pred,pct_gate_active,atten_whole_segment_db,atten_while_active_db
+0,quiet,1.50,quiet,0.0,0.00,nan
+1,hvac_hum,3.00,hvac_hum,90.0,9.73,20.11
+2,voice,1.50,voice,2.7,0.38,5.11
+3,traffic,3.00,traffic,88.7,10.14,28.56
+4,voice,1.00,voice,2.0,0.14,4.84
+5,machinery,3.00,hvac_hum,90.0,9.81,21.65
+6,hvac_hum,2.00,hvac_hum,100.0,24.52,24.52

@@ -1,0 +1,334 @@
+REVERB LOW-LATENCY OPTIMIZATION PATCH
+Patches "Reverb Rebuilt" in place. Copy each "--- path ---" section
+into the file at that path. Read docs/Integration_plan.md first.
+
+Legend: [FIX]  = corrects a real bug found while doing this pass
+        [OPT]  = latency/accuracy optimization
+        [-]    = unchanged, not included here
+
+└── Reverb Rebuilt/
+    ├── docs/
+    │   └── Integration_plan.md                 [REWRITE]
+    ├── firmware/
+    │   ├── platformio.ini                      [OPT - build flags]
+    │   └── src/
+    │       ├── config.h                        [OPT - buffers, taps, gating]
+    │       ├── dsp_filters.h                   [OPT - RollingWindow]
+    │       ├── dsp_filters.cpp                 [OPT - branch-free + IRAM]
+    │       ├── anc_controller.h                [OPT - simplified]
+    │       ├── anc_controller.cpp              [OPT - simplified + IRAM]
+    │       ├── features.h                      [OPT - +speech band fn]
+    │       ├── features.cpp                    [OPT - float FFT, +fn]
+    │       ├── shared_state.h                  [OPT - +latency/fast-trip]
+    │       ├── telemetry.cpp                   [OPT - +new fields]
+    │       ├── display.cpp                     [OPT - +fast-trip text]
+    │       ├── main.cpp                        [FIX - buffer bug, +gating]
+    │       ├── audio_io.h / audio_io.cpp        [-]
+    │       ├── secondary_path_coeffs.h          [-]
+    │       ├── ml_models.h                      [-]
+    │       └── telemetry.h / display.h          [-]
+    ├── anc_core/
+    │   ├── dsp.py                              [OPT - RollingWindow]
+    │   ├── features.py                         [OPT - +speech band fn]
+    │   ├── gating.py                           [OPT - +TwoTierGate]
+    │   ├── pipeline.py                         [OPT - simplified, taps=48]
+    │   └── __init__.py / classifier.py / signals.py  [-]
+    ├── run_end_to_end_demo.py                   [OPT - TwoTierGate]
+    ├── matlab/
+    │   ├── run_all.m                           [FIX - mu/taps mismatch]
+    │   └── anc_core_simulation.m / others       [-]
+    ├── ml/                                      [-]
+    ├── analytics/                               [-]
+    └── dashboard/
+        ├── index.html                          [OPT - +latency KPI]
+        ├── app.js                              [OPT - +latency, fast-trip]
+        ├── style.css                           [OPT - 6-col grid]
+        └── replay_server.py                    [-]
+
+
+--- Reverb Rebuilt/docs/Integration_plan.md ---
+
+# Reverb -- Integration Plan (v3: latency-optimized)
+
+## What changed in this pass
+
+This pass optimizes two DIFFERENT kinds of latency, because "as low
+latency as possible" means different things depending on which one
+you're asking about:
+
+1. **DSP loop latency** -- mic sample in, anti-noise sample out.
+   Microseconds to low milliseconds. Determines your minimum duct
+   length (see `duct_causality_check.m`).
+2. **Reaction latency** -- the acoustic environment changes (someone
+   starts talking), the system's gate decision catches up. Hundreds
+   of milliseconds, dominated by how much audio the classifier needs
+   to look at, not by the DSP loop.
+
+### Two real bugs found and fixed along the way
+
+- **`mu` and tap count were never actually matched between MATLAB
+  and firmware.** `run_all.m` used `params.mu = 0.01`; firmware used
+  `FXLMS_MU = 0.02f`. Any discrepancy `comparative_analysis.py`
+  reported was partly just this mismatch, not a real algorithm
+  disagreement. Both now use the same values everywhere: mu=0.02,
+  FxLMS taps=48.
+- **`ml_task`'s feature buffer was never un-rotated.** It copied the
+  raw circular buffer with a plain `memcpy`, which splices two
+  non-adjacent moments in time together at the wrap point. Harmless
+  for FFT-magnitude features (a circular shift only changes phase,
+  which nothing used) but it does corrupt the periodicity
+  autocorrelation and the modulation-index envelope, both of which
+  depend on true time order. Fixed with a proper two-segment copy.
+  (The Python reference in `run_end_to_end_demo.py` never had this
+  bug -- its sliding buffer was already in chronological order. This
+  is exactly the kind of firmware-only bug the multi-implementation
+  cross-checking exists to eventually catch.)
+
+### DSP loop latency optimizations
+
+- Every circular-buffer-with-per-tap-branch loop replaced with a
+  **RollingWindow**: write each sample to two mirrored positions in a
+  double-length buffer, so the last N samples are always one
+  contiguous, branch-free slice. Standard real-time-audio technique;
+  friendlier to the compiler's optimizer than circular indexing, and
+  a straightforward drop-in for `esp-dsp`'s SIMD dot-product/FIR
+  functions later if you adopt that library. That library is NOT used
+  in this pass: I couldn't verify its exact API against your pinned
+  toolchain without hardware to build on, and didn't want to ship
+  speculative calls. The contiguous layout is what makes that
+  migration trivial when you're ready.
+- FFT in `features.cpp` switched from `double` to `float`. ESP32-S3
+  has a hardware single-precision FPU but no hardware double
+  precision -- `double` math there is software-emulated and
+  dramatically slower. (Checked against Espressif's datasheet and
+  forum documentation, not assumed.)
+- Every hot-path function marked `IRAM_ATTR` (predictor, FxLMS,
+  secondary path, the audio task itself) so it executes from internal
+  RAM, not flash -- immune to the cache-miss jitter that concurrent
+  WiFi flash access on the other core can otherwise cause. IRAM is a
+  limited resource: if you add a lot more code to these paths later,
+  watch the linker output for IRAM overflow.
+- `-O2` explicitly set in `platformio.ini` (Arduino-ESP32 builds
+  default to size optimization, not speed).
+- DMA buffers halved: `DMA_BUF_LEN` 32->16, `DMA_BUF_COUNT` 4->3.
+  Buffering latency roughly halves; jitter margin still intact.
+- Real loop-latency telemetry (`esp_timer_get_time()`, microsecond
+  resolution) added, exposed as `loop_latency_us_avg` /
+  `loop_latency_us_max` -- so buffer sizes can be tuned against
+  MEASURED numbers once hardware exists, not assumptions. Note the
+  measurement itself costs a little (two timer reads per sample) --
+  small, but non-zero.
+- The compute headroom this freed up was spent on accuracy:
+  `FXLMS_TAPS` 32->48 for deeper cancellation, not left on the table.
+
+**Net effect on causality**: `matlab/run_all.m`'s assumed loop
+latency drops from 2.5 ms to 1.5 ms (still a placeholder pending real
+measurement, but a better-justified one). A 0.9 m duct gives sound
+~2.62 ms of travel time (0.9 / 343). At the old 2.5 ms assumption
+that left only ~0.12 ms of margin (minimum causal length ~0.86 m --
+barely under your duct). At 1.5 ms the margin is ~1.12 ms (minimum
+causal length ~0.51 m). Concretely: once you have real hardware
+numbers you could shorten the duct rig and still be causal, or keep
+0.9 m and have a much bigger safety cushion. Both figures are
+assumptions until `loop_latency_us_avg/max` gives you measured ones.
+
+### Reaction latency optimizations
+
+**Fast-pause / slow-confirm gating.** A cheap speech-band
+(300-3400 Hz) energy ratio, computed on a short 64 ms window, can
+*instantly* veto cancellation the moment something looks like it
+might be voice -- it never waits for hysteresis. Only the full
+6-feature classifier, confirmed over 3 consecutive agreeing reads,
+can turn cancellation back *on*. Why asymmetric: wrongly pausing is
+cheap (a few ms of uncancelled noise), wrongly cancelling someone's
+voice is the failure worth avoiding, so pausing gets the fast path
+and resuming gets the confirmed one.
+`ML_TASK_PERIOD_MS` also dropped 50ms->20ms, so even the slow/confirm
+path reacts faster than before (60 ms hold instead of 150 ms).
+
+`FAST_TRIP_THRESHOLD` (0.35) is a starting point that has NOT been
+calibrated on real recordings. Expect to tune it. Known tradeoff: a
+low threshold pauses ANC on any broadband sound with energy in the
+speech band (a hissing fan, say), which would reduce how much
+cancellation you get; a high one lets voice through the fast path
+and leaves it to the slow classifier.
+
+This mirrors `firmware/src/main.cpp`'s `ml_task` in
+`anc_core/gating.py`'s new `TwoTierGate`, so `run_end_to_end_demo.py`
+demonstrates the same fast-pause behavior in software today.
+
+## Everything else
+
+Run instructions and bring-up order from the previous version of
+this doc still apply. Short version:
+
+```
+cd "Reverb Rebuilt"
+python run_end_to_end_demo.py
+python dashboard/replay_server.py --mat exports/mat/demo_telemetry.mat
+# open dashboard/index.html, connect ws://localhost:8765/
+```
+
+
+--- Reverb Rebuilt/firmware/platformio.ini ---
+
+; Reverb ANC Firmware - ESP32-S3
+; Build:           pio run
+; Upload:          pio run -t upload
+; Serial monitor:  pio device monitor -b 115200
+
+[env:esp32-s3-devkitc-1]
+platform = espressif32
+board = esp32-s3-devkitc-1
+framework = arduino
+
+monitor_speed = 115200
+upload_speed = 921600
+
+; -O2 trades a bit of flash size for real-time performance headroom.
+; Arduino-ESP32 builds default to size optimization (-Os).
+build_flags =
+    -D CORE_DEBUG_LEVEL=1
+    -D BOARD_HAS_PSRAM
+    -mfix-esp32-psram-cache-issue
+    -O2
+
+lib_deps =
+    links2004/WebSockets @ ^2.4.1
+    bblanchon/ArduinoJson @ ^7.1.0
+    adafruit/Adafruit SSD1306 @ ^2.5.10
+    adafruit/Adafruit GFX Library @ ^1.11.9
+    adafruit/Adafruit BusIO @ ^1.15.0
+    kosme/arduinoFFT @ ^2.0.4
+
+
+--- Reverb Rebuilt/firmware/src/config.h ---
+
+// config.h
+//
+// Central configuration for the Reverb ANC firmware.
+// Update WIFI_SSID / WIFI_PASSWORD and double-check the pin
+// assignments below against your actual wiring before flashing.
+
+#pragma once
+
+// ======================================================
+// AUDIO
+//
+// DMA_BUF_LEN halved from 32 -> 16 samples: at 16 kHz that's
+// ~1 ms of buffering latency per direction instead of ~2 ms.
+// Use loop_latency_us_avg/max (see shared_state.h) to judge how much
+// further this can safely go once real hardware exists. Compute is
+// not the bottleneck; interrupt/task-switch overhead at very small
+// buffer sizes is the thing to watch, and that can only be judged
+// empirically.
+// ======================================================
+
+#define SAMPLE_RATE_HZ          16000
+#define DMA_BUF_LEN             16
+#define DMA_BUF_COUNT           3
+
+// ======================================================
+// FILTER SIZES
+//
+// FXLMS_TAPS bumped 32 -> 48: the compute headroom freed by the
+// RollingWindow refactor + float-FFT switch paid for deeper, more
+// accurate cancellation. mu MUST match matlab/run_all.m's params.mu
+// and anc_core/pipeline.py's default -- they were mismatched before
+// this pass (0.01 vs 0.02); now all three are 0.02.
+// ======================================================
+
+#define FXLMS_TAPS              48
+#define SECONDARY_PATH_TAPS     64
+#define PREDICTOR_TAPS          16
+#define FXLMS_MU                0.02f
+#define PREDICTOR_MU            0.05f
+#define LEAKAGE                 1e-5f
+
+// ======================================================
+// ML / FEATURES
+//
+// FEATURE_WINDOW_SAMPLES stays at 8192 (512 ms) -- still needed for
+// modulation_index to resolve ~3-8 Hz syllabic energy.
+// ML_TASK_PERIOD_MS dropped 50 -> 20 ms: faster classifier updates,
+// and with the fast-trip mechanism below, materially faster
+// reaction to voice.
+// ======================================================
+
+#define FEATURE_WINDOW_SAMPLES  8192
+#define ML_TASK_PERIOD_MS       20
+#define NUM_NOISE_CLASSES       5
+#define NUM_ML_FEATURES         6
+
+#define CLASS_QUIET      0
+#define CLASS_HVAC_HUM   1
+#define CLASS_TRAFFIC    2
+#define CLASS_MACHINERY  3
+#define CLASS_VOICE      4
+
+// Consecutive agreeing SLOW classifications required before the ANC
+// gate can turn cancellation back ON. At the 20 ms period this is a
+// 60 ms hold (was 150 ms at the old 50 ms period).
+#define GATE_HYSTERESIS_COUNT   3
+
+// ======================================================
+// FAST-TRIP VOICE VETO
+//
+// A cheap, short-window speech-band-energy check that can instantly
+// veto cancellation without waiting for hysteresis. Pausing on a
+// false alarm is cheap (a few ms of uncancelled noise); cancelling
+// someone's voice is the failure worth avoiding. FAST_TRIP_THRESHOLD
+// is a starting point that has NOT been calibrated on real
+// recordings -- tune it once you have them.
+// ======================================================
+
+#define FAST_TRIP_WINDOW_SAMPLES  1024   // 64 ms at 16 kHz
+#define SPEECH_BAND_LOW_HZ        300.0f
+#define SPEECH_BAND_HIGH_HZ       3400.0f
+#define FAST_TRIP_THRESHOLD       0.35f
+
+// ======================================================
+// TELEMETRY
+// ======================================================
+
+#define WIFI_SSID               "CHANGE_ME"
+#define WIFI_PASSWORD           "CHANGE_ME"
+#define WEBSOCKET_PORT          81
+#define TELEMETRY_PERIOD_MS     200
+#define WAVEFORM_RING_SIZE      128
+
+// ======================================================
+// DISPLAY (SSD1306 OLED, I2C)
+// ======================================================
+
+#define OLED_I2C_ADDR           0x3C
+#define OLED_WIDTH              128
+#define OLED_HEIGHT             64
+
+// ======================================================
+// PIN ASSIGNMENTS -- ESP32-S3-DevKitC-1
+// Double-check against your specific board revision's pinout
+// diagram before wiring.
+// ======================================================
+
+#define PIN_MIC_BCLK            4
+#define PIN_MIC_WS              5
+#define PIN_MIC_SD              6
+
+#define PIN_SPK_BCLK            15
+#define PIN_SPK_WS              16
+#define PIN_SPK_DOUT            17
+
+#define PIN_OLED_SDA            8
+#define PIN_OLED_SCL            9
+
+// ======================================================
+// FREERTOS TASK PLACEMENT
+// ======================================================
+
+#define AUDIO_TASK_CORE         1
+#define AUDIO_TASK_PRIORITY     24
+#define ML_TASK_CORE            0
+#define ML_TASK_PRIORITY        10
+#define TELEMETRY_TASK_CORE     0
+#define TELEMETRY_TASK_PRIORITY 5

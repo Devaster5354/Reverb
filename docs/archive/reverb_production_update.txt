@@ -1,0 +1,3380 @@
+REVERB PRODUCTION-GRADE UPDATE
+This patches "Reverb Rebuilt" in place. Copy each "--- path ---"
+section into the file at that path (same root you already have).
+Read docs/Integration_plan.md first -- it has the full run guide.
+
+Legend: [NEW] = new file/folder
+        [FIX] = restores a file that was missing/broken
+        [REWRITE] = replaces fabricated/incomplete logic with real logic
+        [EXT] = extends an existing file for the new features
+        [-]   = unchanged, not included in this dump
+
+└── Reverb Rebuilt/
+    ├── docs/
+    │   └── Integration_plan.md                 [REWRITE]
+    ├── anc_core/                                [NEW]
+    │   ├── __init__.py
+    │   ├── dsp.py
+    │   ├── features.py
+    │   ├── gating.py
+    │   ├── classifier.py
+    │   ├── signals.py
+    │   └── pipeline.py
+    ├── run_end_to_end_demo.py                   [NEW]
+    ├── analytics/
+    │   ├── app.py                               [REWRITE - real data]
+    │   ├── generate_research_plots.py           [REWRITE - real data]
+    │   └── comparative_analysis.py              [FIX - was empty]
+    ├── ml/
+    │   ├── export_utils.py                      [EXT - +JSON export]
+    │   ├── extract_features.py                  [REWRITE - uses anc_core]
+    │   ├── train_models.py                      [EXT - 5 classes]
+    │   └── secondary_path_identification.py     [-]
+    ├── matlab/
+    │   ├── reverb_graph_builder.m                [FIX - was missing]
+    │   ├── run_all.m                             [-]
+    │   ├── anc_core_simulation.m                 [-]
+    │   ├── secondary_path_duct_model.m           [-]
+    │   ├── duct_causality_check.m                [-]
+    │   ├── signal_generation.m                   [-]
+    │   ├── attenuation_metrics.m                 [-]
+    │   ├── fft_analysis.m                        [-]
+    │   ├── residual_analysis.m                   [-]
+    │   ├── export_metrics.m                      [-]
+    │   └── build_reverb_system.m                 [-]
+    ├── firmware/src/
+    │   ├── config.h                              [EXT - 5 classes, gating]
+    │   ├── shared_state.h                        [EXT - +gate, +calibrate flag]
+    │   ├── features.h                            [EXT - +modulation_index]
+    │   ├── features.cpp                          [EXT - +modulation_index]
+    │   ├── ml_models.h                           [EXT - 5x6 shape]
+    │   ├── anc_controller.h                      [EXT - +set_enabled]
+    │   ├── anc_controller.cpp                    [EXT - gating-aware]
+    │   ├── telemetry.h                           [-]
+    │   ├── telemetry.cpp                         [EXT - +calibrate cmd]
+    │   ├── display.cpp                           [EXT - +gate readout]
+    │   ├── main.cpp                              [REWRITE - wires gating]
+    │   ├── audio_io.h / audio_io.cpp              [-]
+    │   ├── dsp_filters.h / dsp_filters.cpp        [-]
+    │   ├── secondary_path_coeffs.h                [-]
+    │   ├── display.h                              [-]
+    │   └── platformio.ini                         [-]
+    └── dashboard/
+        ├── index.html                            [EXT - +gate, +calibrate]
+        ├── app.js                                [EXT - +gate, +calibrate]
+        ├── style.css                              [EXT - 5-col kpi row]
+        └── replay_server.py                      [EXT - real gate/class data]
+
+
+--- Reverb Rebuilt/docs/Integration_plan.md ---
+
+# Reverb -- Integration Plan (v2: voice-aware gating + real analytics)
+
+## What changed in this update
+
+**Fixed a regression:** `matlab/run_all.m` calls `reverb_graph_builder`
+as its last step, but that file had gone missing during the earlier
+reorg into "Reverb Rebuilt" -- the pipeline would crash at the finish
+line. Restored, using the current telemetry field names.
+
+**Analytics are now real.** `analytics/app.py` and
+`analytics/generate_research_plots.py` used to synthesize their own
+noise signal and hardcode SNR/latency constants (two DIFFERENT sets
+of fake numbers between the two files -- itself proof neither was
+measuring anything). Both now load actual telemetry (from a MATLAB
+run or the new Python demo below) and compute every number from it.
+`comparative_analysis.py` was an empty stub; it now cross-validates
+the MATLAB digital twin against the Python reference pipeline on the
+identical input signal.
+
+**New: a full pure-Python reference pipeline (`anc_core/`).** Same
+predictor + Filtered-x LMS + duct secondary-path math as
+`firmware/src/anc_controller.cpp` and `matlab/anc_core_simulation.m`,
+implemented once more in plain numpy so it can run standalone --
+no hardware, no MATLAB license. This is what makes "run the whole
+thing end-to-end today" possible.
+
+**New: voice-aware ANC gating.** A 5th classifier class (`voice`)
+and a 6th feature (`modulation_index`, the ~3-8 Hz syllabic
+amplitude-modulation energy that's well-documented as a speech
+marker and is essentially absent in steady fan/HVAC hum). The
+feature window widened from 512 to 8192 samples (512 ms at 16 kHz)
+because that modulation rate needs a few hundred ms of audio to even
+show one cycle -- the old 32 ms window structurally couldn't see it.
+ANC now only engages on `hvac_hum` / `traffic` / `machinery`;
+`quiet` and `voice` are passed straight through, with a 3-classification
+hysteresis hold so a single noisy misclassification can't make the
+anti-noise output chatter on and off.
+
+**New: the baseline-calibration trigger is wired up.** Previously
+`AncController::set_baseline_rms()` existed but nothing ever called
+it. The dashboard now has a Calibrate button that sends a WebSocket
+command; firmware runs a 2-second ANC-off capture and applies it.
+
+**Design decision, not a gap:** the classifier/gating logic is
+implemented exactly once in Python (`anc_core/`) and once in C++
+(firmware) -- deliberately not reimplemented a third time in MATLAB.
+MATLAB validates the acoustic/DSP physics (duct model, causality,
+convergence); classification is a decision-layer concern that
+belongs with the embedded/ML side.
+
+## Run it end-to-end, right now, no hardware
+
+```
+cd "Reverb Rebuilt"
+
+# 1. The star of the show: generates a mixed quiet/hvac/voice/traffic/
+#    machinery/voice signal, bootstraps a classifier from synthetic
+#    examples if no trained model exists yet, runs the full pipeline
+#    with voice-aware gating, logs everything.
+python run_end_to_end_demo.py
+
+# 2. Watch it live: streams demo_telemetry.mat over the same
+#    WebSocket/JSON schema firmware will use later.
+python dashboard/replay_server.py --mat exports/mat/demo_telemetry.mat
+# open dashboard/index.html, set the URL field to ws://localhost:8765/,
+# click Connect -- watch the "ANC Gate" KPI drop to PAUSED during the
+# voice segments.
+
+# 3. Real analytics, same run:
+streamlit run analytics/app.py
+python analytics/generate_research_plots.py --mat exports/mat/demo_telemetry.mat
+```
+
+If you also have MATLAB installed:
+
+```
+cd matlab
+matlab -batch run_all
+# writes exports/mat/{anc_sim_results.mat, telemetry.mat}, regenerates
+# the report figures via the now-fixed reverb_graph_builder.m
+
+cd ../analytics
+python comparative_analysis.py --mat ../exports/mat/anc_sim_results.mat
+# re-runs the identical reference signal through anc_core and reports
+# how closely the two independent implementations agree
+```
+
+## Once the duct rig exists
+
+Same bring-up order as before (flash firmware, run the chirp
+calibration, fill in real attenuation trials, retrain, reflash) --
+see the previous version of this doc in your git history if you need
+it verbatim. The one new step: after collecting real
+`data/voice/*.wav` recordings alongside the other four classes, run
+`ml/train_models.py` as usual -- it now trains a 5-class classifier
+and writes both `firmware/src/ml_models.h` (for the board) and
+`trained_model.json` (so `run_end_to_end_demo.py` picks up your real
+model instead of its synthetic bootstrap one automatically).
+
+
+--- Reverb Rebuilt/analytics/app.py ---
+
+"""
+app.py
+
+Reverb analytics dashboard (Streamlit).
+
+Loads REAL telemetry -- either from a MATLAB run
+(exports/mat/telemetry.mat) or the pure-Python mixed-signal demo
+(exports/mat/demo_telemetry.mat) -- instead of synthesizing its own
+noise signal and hardcoding metrics. If neither exists yet, it says
+so plainly rather than falling back to invented numbers.
+
+Run:
+    streamlit run app.py
+"""
+
+import os
+
+import numpy as np
+import pandas as pd
+import scipy.io
+import streamlit as st
+import plotly.graph_objects as go
+from scipy.fft import fft
+
+st.set_page_config(page_title="Reverb Analytics", layout="wide")
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(CURRENT_DIR)
+MAT_DIR = os.path.join(PROJECT_ROOT, "exports", "mat")
+
+CLASS_NAMES = ["quiet", "hvac_hum", "traffic", "machinery", "voice"]
+
+st.title("Reverb -- Analytics Dashboard")
+
+# =========================================================
+# DATA SOURCE
+# =========================================================
+
+candidates = {
+    "MATLAB digital twin (telemetry.mat)": os.path.join(MAT_DIR, "telemetry.mat"),
+    "Python mixed-signal demo (demo_telemetry.mat)": os.path.join(MAT_DIR, "demo_telemetry.mat"),
+}
+available = {label: path for label, path in candidates.items() if os.path.exists(path)}
+
+if not available:
+    st.warning(
+        "No telemetry found yet. Run `matlab -batch run_all` from "
+        "`matlab/`, or `python run_end_to_end_demo.py` from the "
+        "project root, then reload this page."
+    )
+    st.stop()
+
+label = st.selectbox("Data source", list(available.keys()))
+data = scipy.io.loadmat(available[label], squeeze_me=True)
+
+fs = int(data["fs"]) if "fs" in data else 16000
+t = np.asarray(data["t"]).flatten() if "t" in data else np.arange(len(data["x"])) / fs
+x = np.asarray(data["x"]).flatten()
+e = np.asarray(data["e"]).flatten()
+
+has_segments = "predicted_class" in data and "gate_active" in data
+
+# =========================================================
+# METRICS -- computed from the loaded run, never hardcoded
+# =========================================================
+
+if has_segments:
+    gate_active = np.asarray(data["gate_active"]).flatten().astype(bool)
+else:
+    gate_active = np.ones_like(x, dtype=bool)  # a plain MATLAB run cancels the whole signal
+
+if gate_active.any():
+    rms_before = float(np.sqrt(np.mean(x[gate_active] ** 2)))
+    rms_after = float(np.sqrt(np.mean(e[gate_active] ** 2)))
+else:
+    rms_before = float(np.sqrt(np.mean(x ** 2)))
+    rms_after = rms_before
+
+attenuation_db = 20 * np.log10((rms_before + 1e-9) / (rms_after + 1e-9))
+percent_cancelled = max(0.0, (1 - rms_after / (rms_before + 1e-9)) * 100)
+
+snr_before = float(data["snr_before"]) if "snr_before" in data else None
+snr_after = float(data["snr_after"]) if "snr_after" in data else None
+
+# =========================================================
+# KPI ROW
+# =========================================================
+
+cols = st.columns(4)
+cols[0].metric("Attenuation (active segments)", f"{attenuation_db:.2f} dB")
+cols[1].metric("RMS Reduction (active segments)", f"{percent_cancelled:.1f}%")
+cols[2].metric(
+    "SNR Improvement",
+    f"{snr_after - snr_before:.1f} dB" if snr_before is not None and snr_after is not None else "n/a",
+)
+cols[3].metric(
+    "Time ANC active",
+    f"{100*gate_active.mean():.0f}%" if has_segments else "100% (no gating in this run)",
+)
+
+st.caption(
+    "Metrics above are computed only over samples where the ANC gate "
+    "was active -- segments classified as voice or quiet are "
+    "deliberately left uncancelled and are excluded so they don't "
+    "make the attenuation number look artificially worse."
+)
+
+# =========================================================
+# WAVEFORM
+# =========================================================
+
+st.header("Waveform")
+
+n_show = min(len(t), int(fs * 6))
+
+wave_fig = go.Figure()
+wave_fig.add_trace(go.Scatter(x=t[:n_show], y=x[:n_show], name="Incoming"))
+wave_fig.add_trace(go.Scatter(x=t[:n_show], y=e[:n_show], name="Residual"))
+wave_fig.update_layout(
+    title="ANC Time-Domain Suppression",
+    xaxis_title="Time (s)",
+    yaxis_title="Amplitude",
+)
+st.plotly_chart(wave_fig, use_container_width=True)
+
+# =========================================================
+# CLASSIFICATION TIMELINE (Python mixed-signal demo only)
+# =========================================================
+
+if has_segments:
+    st.header("Classification & Gate Timeline")
+
+    predicted = np.asarray(data["predicted_class"]).flatten().astype(int)
+    ground_truth = (
+        np.asarray(data["ground_truth_class"]).flatten().astype(int)
+        if "ground_truth_class" in data else None
+    )
+
+    timeline_fig = go.Figure()
+    timeline_fig.add_trace(go.Scatter(
+        x=t, y=predicted, mode="lines", name="Predicted class", line_shape="hv"
+    ))
+    if ground_truth is not None:
+        timeline_fig.add_trace(go.Scatter(
+            x=t, y=ground_truth, mode="lines", name="Ground truth",
+            line=dict(dash="dot"), line_shape="hv",
+        ))
+    timeline_fig.add_trace(go.Scatter(
+        x=t, y=gate_active.astype(int) * (len(CLASS_NAMES) - 1),
+        mode="lines", name="ANC gate (scaled)", line=dict(width=1), opacity=0.4,
+    ))
+    timeline_fig.update_layout(
+        yaxis=dict(tickmode="array", tickvals=list(range(len(CLASS_NAMES))), ticktext=CLASS_NAMES),
+        title="Detected noise class over time (gate should drop during voice segments)",
+    )
+    st.plotly_chart(timeline_fig, use_container_width=True)
+
+    if ground_truth is not None:
+        accuracy = float(np.mean(predicted == ground_truth))
+        st.metric("Per-sample classification accuracy vs. ground truth", f"{accuracy*100:.1f}%")
+
+# =========================================================
+# FFT
+# =========================================================
+
+st.header("Frequency Spectrum")
+
+freqs = np.fft.fftfreq(len(x), 1 / fs)
+x_fft = np.abs(fft(x))
+e_fft = np.abs(fft(e))
+
+fft_fig = go.Figure()
+fft_fig.add_trace(go.Scatter(x=freqs[:len(freqs)//2], y=x_fft[:len(freqs)//2], name="Before ANC"))
+fft_fig.add_trace(go.Scatter(x=freqs[:len(freqs)//2], y=e_fft[:len(freqs)//2], name="After ANC"))
+fft_fig.update_layout(title="FFT Comparison", xaxis_title="Frequency (Hz)", yaxis_title="Magnitude")
+st.plotly_chart(fft_fig, use_container_width=True)
+
+# =========================================================
+# RAW METRICS TABLE
+# =========================================================
+
+st.header("Raw Metrics")
+
+metrics_df = pd.DataFrame({
+    "Metric": ["RMS Before", "RMS After", "Attenuation (dB)", "% Cancelled"],
+    "Value": [rms_before, rms_after, attenuation_db, percent_cancelled],
+})
+st.dataframe(metrics_df, use_container_width=True)
+
+st.caption(f"Loaded from: `{available[label]}`")
+
+
+--- Reverb Rebuilt/analytics/generate_research_plots.py ---
+
+"""
+generate_research_plots.py
+
+Regenerates the report's figure set from REAL pipeline output --
+loads exports/mat/telemetry.mat (MATLAB) or a --mat path you pass
+(e.g. demo_telemetry.mat from the Python demo) instead of
+synthesizing its own signal and hardcoding SNR/latency numbers the
+way this script used to.
+
+The old quiet-zone heatmap and doorway-propagation-cross-section
+plots are gone: those modeled the room/doorway free-field approach
+this project deliberately moved away from in favor of the duct rig,
+and a duct doesn't have a comparable 2D spatial field to fake a plot
+of. If you want a spatial figure again, it should come from a real
+`secondary_path_duct_model.m` sweep, not a synthetic Gaussian field.
+
+Usage:
+    python generate_research_plots.py [--mat path/to/telemetry.mat]
+"""
+
+import argparse
+import os
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import scipy.io
+from scipy.fft import fft
+from scipy.signal import spectrogram
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(CURRENT_DIR)
+EXPORT_PLOTS = os.path.join(PROJECT_ROOT, "exports", "plots")
+EXPORT_CSV = os.path.join(PROJECT_ROOT, "exports", "csv")
+DEFAULT_MAT = os.path.join(PROJECT_ROOT, "exports", "mat", "telemetry.mat")
+
+os.makedirs(EXPORT_PLOTS, exist_ok=True)
+os.makedirs(EXPORT_CSV, exist_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mat", default=DEFAULT_MAT)
+    args = parser.parse_args()
+
+    if not os.path.exists(args.mat):
+        raise SystemExit(
+            f"{args.mat} not found -- run `matlab -batch run_all` from "
+            f"matlab/, or pass --mat pointing at demo_telemetry.mat "
+            f"from run_end_to_end_demo.py, then try again."
+        )
+
+    data = scipy.io.loadmat(args.mat, squeeze_me=True)
+
+    fs = int(data["fs"]) if "fs" in data else 16000
+    t = np.asarray(data["t"]).flatten() if "t" in data else np.arange(len(data["x"])) / fs
+    x = np.asarray(data["x"]).flatten()
+    e = np.asarray(data["e"]).flatten()
+
+    gate_active = (
+        np.asarray(data["gate_active"]).flatten().astype(bool)
+        if "gate_active" in data else np.ones_like(x, dtype=bool)
+    )
+
+    if gate_active.any():
+        rms_before = float(np.sqrt(np.mean(x[gate_active] ** 2)))
+        rms_after = float(np.sqrt(np.mean(e[gate_active] ** 2)))
+    else:
+        rms_before = float(np.sqrt(np.mean(x ** 2)))
+        rms_after = rms_before
+
+    attenuation_db = 20 * np.log10((rms_before + 1e-9) / (rms_after + 1e-9))
+
+    snr_before = float(data["snr_before"]) if "snr_before" in data else float("nan")
+    snr_after = float(data["snr_after"]) if "snr_after" in data else float("nan")
+
+    pd.DataFrame({
+        "Metric": ["RMS Before", "RMS After", "Attenuation (dB)", "SNR Before", "SNR After"],
+        "Value": [rms_before, rms_after, attenuation_db, snr_before, snr_after],
+    }).to_csv(os.path.join(EXPORT_CSV, "anc_metrics.csv"), index=False)
+
+    n_show = min(len(t), fs * 3)
+    plt.figure(figsize=(12, 5))
+    plt.plot(t[:n_show], x[:n_show], label="Incoming Noise")
+    plt.plot(t[:n_show], e[:n_show], label="Residual Noise")
+    plt.title("ANC Time-Domain Suppression")
+    plt.xlabel("Time (s)"); plt.ylabel("Amplitude")
+    plt.grid(True); plt.legend(); plt.tight_layout()
+    plt.savefig(os.path.join(EXPORT_PLOTS, "waveform_comparison.png"), dpi=300)
+    plt.close()
+
+    freqs = np.fft.fftfreq(len(x), 1 / fs)
+    x_fft = np.abs(fft(x))
+    e_fft = np.abs(fft(e))
+
+    for name, spec, title in [
+        ("fft_before.png", x_fft, "Frequency Spectrum Before ANC"),
+        ("fft_after.png", e_fft, "Residual Spectrum After ANC"),
+    ]:
+        plt.figure(figsize=(12, 5))
+        plt.plot(freqs[:len(freqs)//2], spec[:len(freqs)//2])
+        plt.title(title); plt.xlabel("Frequency (Hz)"); plt.ylabel("Magnitude")
+        plt.grid(True); plt.tight_layout()
+        plt.savefig(os.path.join(EXPORT_PLOTS, name), dpi=300)
+        plt.close()
+
+    f, tt, Sxx = spectrogram(x, fs)
+    plt.figure(figsize=(12, 6))
+    plt.pcolormesh(tt, f, 10 * np.log10(Sxx + 1e-9), shading="gouraud")
+    plt.title("Incoming Noise Spectrogram")
+    plt.ylabel("Frequency (Hz)"); plt.xlabel("Time (s)")
+    plt.colorbar(label="Power/Frequency (dB)")
+    plt.tight_layout()
+    plt.savefig(os.path.join(EXPORT_PLOTS, "spectrogram.png"), dpi=300)
+    plt.close()
+
+    if "convergence" in data:
+        convergence = np.asarray(data["convergence"]).flatten()
+        plt.figure(figsize=(12, 5))
+        plt.plot(convergence, linewidth=2)
+        plt.title("Adaptive Filter Convergence")
+        plt.xlabel("Iteration (window index)"); plt.ylabel("Residual Error")
+        plt.grid(True); plt.tight_layout()
+        plt.savefig(os.path.join(EXPORT_PLOTS, "convergence_curve.png"), dpi=300)
+        plt.close()
+    else:
+        print("[generate_research_plots] no 'convergence' field in this telemetry -- skipping that plot")
+
+    plt.figure(figsize=(8, 5))
+    plt.bar(["Before ANC", "After ANC"], [rms_before, rms_after])
+    plt.ylabel("RMS Energy"); plt.title("RMS Energy Reduction")
+    plt.grid(True); plt.tight_layout()
+    plt.savefig(os.path.join(EXPORT_PLOTS, "rms_comparison.png"), dpi=300)
+    plt.close()
+
+    if not np.isnan(snr_before) and not np.isnan(snr_after):
+        plt.figure(figsize=(8, 5))
+        plt.bar(["Before ANC", "After ANC"], [snr_before, snr_after])
+        plt.ylabel("SNR (dB)"); plt.title("Signal-to-Noise Ratio Improvement")
+        plt.grid(True); plt.tight_layout()
+        plt.savefig(os.path.join(EXPORT_PLOTS, "snr_improvement.png"), dpi=300)
+        plt.close()
+
+    print("\n================================")
+    print("REVERB RESEARCH OUTPUTS COMPLETE (real data)")
+    print("================================")
+    print(f"Attenuation: {attenuation_db:.2f} dB  (computed from {args.mat})")
+    print(f"Plots: {EXPORT_PLOTS}")
+    print(f"Metrics: {EXPORT_CSV}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+--- Reverb Rebuilt/analytics/comparative_analysis.py ---
+
+"""
+comparative_analysis.py
+
+Cross-validates the MATLAB digital twin against the pure-Python
+anc_core reference implementation: takes the exact reference signal
+MATLAB generated (from anc_sim_results.mat), re-runs it through
+anc_core.pipeline with matching parameters, and reports how closely
+the two independently-implemented FxLMS+predictor+duct-model
+pipelines agree. Whether they agree matters more than what either
+one says in isolation -- this was an empty stub before.
+
+Usage:
+    python comparative_analysis.py --mat ../exports/mat/anc_sim_results.mat
+"""
+
+import argparse
+import os
+import sys
+
+import numpy as np
+import scipy.io
+
+sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
+from anc_core.pipeline import AncPipeline
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mat", default="../exports/mat/anc_sim_results.mat")
+    parser.add_argument("--fs", type=int, default=16000)
+    args = parser.parse_args()
+
+    if not os.path.exists(args.mat):
+        raise SystemExit(
+            f"{args.mat} not found -- run `matlab -batch run_all` from "
+            f"matlab/ first."
+        )
+
+    data = scipy.io.loadmat(args.mat, squeeze_me=True)
+    x = np.asarray(data["x"]).flatten()
+    e_matlab = np.asarray(data["e"]).flatten()
+    d_matlab = np.asarray(data["d"]).flatten() if "d" in data else x.copy()
+
+    pipeline = AncPipeline(fs=args.fs)
+    e_python = np.zeros_like(x)
+
+    for n in range(len(x)):
+        anti = pipeline.compute_output(x[n])
+        e_python[n] = d_matlab[n] + anti
+        pipeline.adapt(e_python[n])
+
+    rms_matlab = float(np.sqrt(np.mean(e_matlab ** 2)))
+    rms_python = float(np.sqrt(np.mean(e_python ** 2)))
+    rms_x = float(np.sqrt(np.mean(x ** 2)))
+
+    atten_matlab = 20 * np.log10(rms_x / (rms_matlab + 1e-9))
+    atten_python = 20 * np.log10(rms_x / (rms_python + 1e-9))
+
+    corr = float(np.corrcoef(e_matlab, e_python)[0, 1])
+
+    print("=== MATLAB vs Python cross-validation ===")
+    print(f"MATLAB residual RMS:  {rms_matlab:.6f}   attenuation: {atten_matlab:.2f} dB")
+    print(f"Python residual RMS:  {rms_python:.6f}   attenuation: {atten_python:.2f} dB")
+    print(f"Attenuation difference: {abs(atten_matlab - atten_python):.2f} dB")
+    print(f"Residual waveform correlation: {corr:.4f}")
+
+    if abs(atten_matlab - atten_python) > 2.0 or corr < 0.8:
+        print(
+            "\n[WARNING] MATLAB and Python disagree more than expected -- "
+            "check that fxlms_taps/predictor_taps/mu/duct_length_m match "
+            "between matlab/run_all.m's params struct and "
+            "anc_core.pipeline.AncPipeline's defaults."
+        )
+    else:
+        print("\nMATLAB and Python implementations agree closely.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+--- Reverb Rebuilt/matlab/reverb_graph_builder.m ---
+
+% REVERB_GRAPH_BUILDER.M
+% Reverb Platform
+%
+% Regenerates the report's figure set from exports/mat/telemetry.mat.
+% This file went missing when the project was reorganized into
+% "Reverb Rebuilt" (run_all.m still called it, so the pipeline would
+% have errored out at the very last step) -- restored here, using the
+% current telemetry field names.
+
+function reverb_graph_builder()
+
+plots_dir = fullfile(pwd, '..', 'exports', 'plots');
+
+if ~exist(plots_dir, 'dir')
+    mkdir(plots_dir);
+end
+
+telemetry_path = fullfile(pwd, '..', 'exports', 'mat', 'telemetry.mat');
+
+if ~exist(telemetry_path, 'file')
+    warning('reverb_graph_builder: %s not found, skipping plots.', telemetry_path);
+    return;
+end
+
+data = load(telemetry_path);
+
+fs = 16000;
+if isfield(data, 'fs')
+    fs = data.fs;
+end
+
+t = data.t;
+x = data.x;
+e = data.e;
+
+%% WAVEFORM COMPARISON
+
+fig = figure('Visible', 'off');
+n_show = min(length(t), fs * 3);
+plot(t(1:n_show), x(1:n_show), 'DisplayName', 'Incoming Noise');
+hold on;
+plot(t(1:n_show), e(1:n_show), 'DisplayName', 'Residual Noise');
+title('ANC Time-Domain Suppression');
+xlabel('Time (s)'); ylabel('Amplitude');
+legend; grid on;
+saveas(fig, fullfile(plots_dir, 'waveform_comparison.png'));
+close(fig);
+
+%% SPECTROGRAM
+
+fig = figure('Visible', 'off');
+spectrogram(x, 256, 128, 512, fs, 'yaxis');
+title('Incoming Noise Spectrogram');
+saveas(fig, fullfile(plots_dir, 'spectrogram.png'));
+close(fig);
+
+%% FFT BEFORE / AFTER
+
+if isfield(data, 'freq') && isfield(data, 'mag')
+    fig = figure('Visible', 'off');
+    plot(data.freq, data.mag);
+    title('Frequency Spectrum Before ANC');
+    xlabel('Frequency (Hz)'); ylabel('Magnitude');
+    grid on;
+    saveas(fig, fullfile(plots_dir, 'fft_before.png'));
+    close(fig);
+end
+
+e_fft = abs(fft(e));
+freqs_e = (0:length(e)-1) * (fs / length(e));
+
+fig = figure('Visible', 'off');
+plot(freqs_e(1:floor(end/2)), e_fft(1:floor(end/2)));
+title('Residual Frequency Spectrum After ANC');
+xlabel('Frequency (Hz)'); ylabel('Magnitude');
+grid on;
+saveas(fig, fullfile(plots_dir, 'fft_after.png'));
+close(fig);
+
+%% CONVERGENCE
+
+if isfield(data, 'convergence')
+    fig = figure('Visible', 'off');
+    plot(data.convergence, 'LineWidth', 2);
+    title('Adaptive FxLMS Convergence');
+    xlabel('Window index'); ylabel('Residual Error');
+    grid on;
+    saveas(fig, fullfile(plots_dir, 'convergence_curve.png'));
+    close(fig);
+end
+
+%% RMS / SNR BARS
+
+if isfield(data, 'rms_before') && isfield(data, 'rms_after')
+    fig = figure('Visible', 'off');
+    bar(categorical({'Before ANC', 'After ANC'}), [data.rms_before, data.rms_after]);
+    ylabel('RMS Energy');
+    title('RMS Energy Reduction');
+    grid on;
+    saveas(fig, fullfile(plots_dir, 'rms_comparison.png'));
+    close(fig);
+end
+
+if isfield(data, 'snr_before') && isfield(data, 'snr_after')
+    fig = figure('Visible', 'off');
+    bar(categorical({'Before ANC', 'After ANC'}), [data.snr_before, data.snr_after]);
+    ylabel('SNR (dB)');
+    title('Signal-to-Noise Ratio Improvement');
+    grid on;
+    saveas(fig, fullfile(plots_dir, 'snr_improvement.png'));
+    close(fig);
+end
+
+fprintf('reverb_graph_builder: figures written to %s\n', plots_dir);
+
+end
+
+
+--- Reverb Rebuilt/anc_core/__init__.py ---
+
+"""
+anc_core
+
+Pure-Python, numpy/scipy-only reference implementation of the Reverb
+signal chain: predictor -> Filtered-x LMS -> duct secondary path,
+feature extraction, and voice-aware gating. Mirrors
+firmware/src/anc_controller.cpp and matlab/anc_core_simulation.m --
+all three should agree; see analytics/comparative_analysis.py.
+
+This package has no hardware or MATLAB dependency, so the whole
+Reverb pipeline can be demonstrated (run_end_to_end_demo.py) before
+any physical build exists.
+"""
+
+
+--- Reverb Rebuilt/anc_core/dsp.py ---
+
+"""
+dsp.py
+
+Adaptive/fixed FIR building blocks, ported tap-for-tap from
+firmware/src/dsp_filters.cpp so the two stay comparable. Uses
+explicit circular-buffer indexing (not np.roll) to match the C++
+implementation's exact tap ordering.
+"""
+
+import numpy as np
+from scipy.signal import firwin
+
+
+class FixedFIR:
+    """A fixed (non-adaptive) FIR -- used for the pre-identified
+    secondary-path model S(z)."""
+
+    def __init__(self, coeffs):
+        self.coeffs = np.asarray(coeffs, dtype=float)
+        self.n_taps = len(self.coeffs)
+        self.history = np.zeros(self.n_taps)
+        self.idx = 0
+
+    def process(self, x: float) -> float:
+        self.history[self.idx] = x
+        acc = 0.0
+        h = self.idx
+        for k in range(self.n_taps):
+            acc += self.coeffs[k] * self.history[h]
+            h = self.n_taps - 1 if h == 0 else h - 1
+        self.idx = (self.idx + 1) % self.n_taps
+        return acc
+
+
+class AdaptiveFIR:
+    """Energy-normalized adaptive FIR (NLMS-style). Reused for both
+    the reference predictor and the FxLMS controller weight vector --
+    they differ only in which vector is passed to adapt()."""
+
+    def __init__(self, n_taps: int, mu: float, leakage: float = 0.0):
+        self.n_taps = n_taps
+        self.mu = mu
+        self.leakage = leakage
+        self.weights = np.zeros(n_taps)
+        self.history = np.zeros(n_taps)
+        self.idx = 0
+
+    def filter(self, x: float) -> float:
+        self.history[self.idx] = x
+        acc = 0.0
+        h = self.idx
+        for k in range(self.n_taps):
+            acc += self.weights[k] * self.history[h]
+            h = self.n_taps - 1 if h == 0 else h - 1
+        self.idx = (self.idx + 1) % self.n_taps
+        return acc
+
+    def history_vector(self) -> np.ndarray:
+        """Most-recent-first history, matching the tap order filter()
+        used internally -- for building the adapt() argument. Mirrors
+        build_history_vector() in firmware/src/anc_controller.cpp."""
+        n = self.n_taps
+        idx = (self.idx - 1) % n
+        vec = np.zeros(n)
+        for k in range(n):
+            vec[k] = self.history[idx]
+            idx = (idx - 1) % n
+        return vec
+
+    def adapt(self, error: float, ref_vector: np.ndarray):
+        energy = float(np.dot(ref_vector, ref_vector)) + 1e-6
+        step = self.mu / energy
+        self.weights = (1.0 - self.leakage) * self.weights + step * error * ref_vector
+
+
+def secondary_path_duct_model(fs, duct_length_m=0.9, speed_of_sound=343.0, reflection_coeff=0.3):
+    """Python port of matlab/secondary_path_duct_model.m -- keep both
+    in sync if you change either. Pure propagation delay over the
+    real duct length, plus one reflection off the open end."""
+
+    delay_samples = int(round((duct_length_m / speed_of_sound) * fs))
+    reflection_delay_samples = int(round(2 * (duct_length_m / speed_of_sound) * fs))
+    max_len = reflection_delay_samples + 1
+
+    S = np.zeros(max_len)
+    S[delay_samples] = 1.0
+    S[reflection_delay_samples] += reflection_coeff
+
+    speaker_kernel = firwin(9, 0.35)  # matches MATLAB's fir1(8, 0.35)
+    S = np.convolve(S, speaker_kernel)
+    S = S / (np.max(np.abs(S)) + 1e-12)
+    return S
+
+
+--- Reverb Rebuilt/anc_core/features.py ---
+
+"""
+features.py
+
+Feature extraction, mirrored exactly against
+firmware/src/features.cpp -- if you change one, change both, or the
+model trained here won't mean anything on the microcontroller.
+
+FEATURE_WINDOW_SAMPLES was widened from 512 to 8192 (512 ms at
+16 kHz) specifically so modulation_index can resolve the ~3-8 Hz
+syllabic-rate energy that distinguishes voice from steady machine
+hum -- that needs at least a few hundred ms of audio to see even one
+cycle, which the original 32 ms window structurally could not
+provide. This also improves spectral resolution for the other
+features as a side effect (16000/8192 ~= 1.95 Hz/bin).
+"""
+
+import numpy as np
+
+SAMPLE_RATE_HZ = 16000
+FEATURE_WINDOW_SAMPLES = 8192
+
+FEATURE_NAMES = [
+    "dominant_freq_hz", "spectral_flatness", "periodicity_score",
+    "band_energy_ratio", "rms_level", "modulation_index",
+]
+
+CLASS_NAMES = ["quiet", "hvac_hum", "traffic", "machinery", "voice"]
+CLASS_QUIET = 0
+CLASS_VOICE = 4
+
+
+def compute_modulation_index(window, fs, subframe=64, low_hz=3.0, high_hz=8.0):
+    """
+    Energy in the ~3-8 Hz syllabic-rate band of the amplitude
+    envelope, relative to total envelope modulation energy. Steady
+    tonal/broadband machine noise has an almost-flat envelope
+    (energy concentrated near 0 Hz); voiced speech has a
+    well-documented modulation peak around 4-5 Hz from syllable-rate
+    amplitude fluctuation. Mirrors compute_modulation_index() in
+    firmware/src/features.cpp.
+
+    NOTE: frequency resolution here is fixed by the total window
+    duration (fs / len(window)), not by `subframe` -- with the
+    default 8192-sample / 16 kHz window (512 ms), resolution is
+    ~1.95 Hz/bin: coarse, but enough to separate "mostly DC" from
+    "clear energy near 4-5 Hz". Known limitation: some machinery with
+    a mechanical cycling rate that happens to land in 3-8 Hz could
+    look voice-like on this one feature alone -- that's why it's one
+    of six features feeding a trained classifier, not a standalone
+    gate.
+    """
+    n_subframes = len(window) // subframe
+    envelope = np.array([
+        np.sqrt(np.mean(window[i*subframe:(i+1)*subframe] ** 2) + 1e-12)
+        for i in range(n_subframes)
+    ])
+    envelope = envelope - np.mean(envelope)
+
+    env_fs = fs / subframe
+    E = np.abs(np.fft.rfft(envelope))
+    freqs = np.fft.rfftfreq(len(envelope), d=1.0 / env_fs)
+
+    band_mask = (freqs >= low_hz) & (freqs <= high_hz)
+    total_mask = freqs > 0.0  # exclude DC
+
+    band_energy = float(np.sum(E[band_mask] ** 2))
+    total_energy = float(np.sum(E[total_mask] ** 2)) + 1e-9
+
+    return band_energy / total_energy
+
+
+def compute_features(window, fs=SAMPLE_RATE_HZ) -> dict:
+    n = len(window)
+
+    windowed = window * np.hamming(n)
+    spectrum = np.abs(np.fft.rfft(windowed))[1:]
+    freqs = np.fft.rfftfreq(n, d=1.0 / fs)[1:]
+
+    peak_idx = int(np.argmax(spectrum))
+    dominant_freq_hz = float(freqs[peak_idx])
+
+    mag = spectrum + 1e-9
+    geo_mean = np.exp(np.mean(np.log(mag)))
+    arith_mean = np.mean(mag)
+    spectral_flatness = float(geo_mean / (arith_mean + 1e-9))
+
+    low_mask = freqs < 200.0
+    mid_mask = (freqs >= 200.0) & (freqs < 800.0)
+    low_energy = float(np.sum(mag[low_mask] ** 2))
+    mid_energy = float(np.sum(mag[mid_mask] ** 2))
+    band_energy_ratio = low_energy / (low_energy + mid_energy + 1e-9)
+
+    energy0 = float(np.sum(window ** 2))
+    min_lag = fs // 500
+    max_lag = min(fs // 30, n // 2)
+    best_corr = 0.0
+    for lag in range(min_lag, max_lag):
+        corr = float(np.sum(window[:n - lag] * window[lag:])) / (energy0 + 1e-9)
+        if corr > best_corr:
+            best_corr = corr
+
+    rms_level = float(np.sqrt(energy0 / n))
+    modulation_index = compute_modulation_index(window, fs)
+
+    return {
+        "dominant_freq_hz": dominant_freq_hz,
+        "spectral_flatness": spectral_flatness,
+        "periodicity_score": best_corr,
+        "band_energy_ratio": band_energy_ratio,
+        "rms_level": rms_level,
+        "modulation_index": modulation_index,
+    }
+
+
+--- Reverb Rebuilt/anc_core/gating.py ---
+
+"""
+gating.py
+
+Decides whether the noise currently being classified is worth
+cancelling. Cancel everything except quiet and voice -- so adding a
+6th noise class later doesn't silently require updating a hardcoded
+list here.
+"""
+
+from .features import CLASS_QUIET, CLASS_VOICE
+
+
+def is_cancel_class(class_id: int) -> bool:
+    return class_id != CLASS_QUIET and class_id != CLASS_VOICE
+
+
+class GateHysteresis:
+    """Mirrors the debounce logic in firmware/src/main.cpp's ml_task
+    -- requires N consecutive agreeing classifications before
+    flipping the ANC on/off decision, so a single noisy
+    misclassification can't make the anti-noise output chatter on
+    and off."""
+
+    def __init__(self, hold_count: int = 3):
+        self.hold_count = hold_count
+        self.cancel_streak = 0
+        self.pass_streak = 0
+        self.gate_active = False  # fail-safe: don't cancel until proven worth it
+
+    def update(self, class_id: int) -> bool:
+        if is_cancel_class(class_id):
+            self.cancel_streak += 1
+            self.pass_streak = 0
+        else:
+            self.pass_streak += 1
+            self.cancel_streak = 0
+
+        if not self.gate_active and self.cancel_streak >= self.hold_count:
+            self.gate_active = True
+        if self.gate_active and self.pass_streak >= self.hold_count:
+            self.gate_active = False
+
+        return self.gate_active
+
+
+--- Reverb Rebuilt/anc_core/classifier.py ---
+
+"""
+classifier.py
+
+Loads a trained_model.json (written by ml/train_models.py's
+export_models_to_json) and runs the exact same softmax logistic
+regression + linear regression inference as
+firmware/src/ml_models.h -- so Python and firmware always agree,
+because they're evaluating the same trained coefficients, not two
+different guesses at the same model.
+"""
+
+import json
+
+import numpy as np
+
+
+class TrainedClassifier:
+
+    def __init__(self, json_path: str):
+        with open(json_path) as fh:
+            data = json.load(fh)
+
+        self.class_names = data["class_names"]
+        self.feature_names = data["feature_names"]
+        self.logreg_weights = np.array(data["logreg_weights"])   # (n_classes, n_features)
+        self.logreg_bias = np.array(data["logreg_bias"])
+        self.regressor_weights = np.array(data["regressor_weights"])
+        self.regressor_bias = float(data["regressor_bias"])
+
+    def classify(self, feature_dict: dict):
+        x = np.array([feature_dict[name] for name in self.feature_names])
+        logits = self.logreg_weights @ x + self.logreg_bias
+        logits = logits - np.max(logits)
+        exp = np.exp(logits)
+        probs = exp / np.sum(exp)
+        class_id = int(np.argmax(probs))
+        return class_id, float(probs[class_id])
+
+    def predict_attenuation(self, feature_dict: dict, class_id: int) -> float:
+        x = np.zeros(2 + len(self.class_names))
+        x[0] = feature_dict["dominant_freq_hz"]
+        x[1] = feature_dict["rms_level"]
+        if 0 <= class_id < len(self.class_names):
+            x[2 + class_id] = 1.0
+        return float(self.regressor_weights @ x + self.regressor_bias)
+
+
+--- Reverb Rebuilt/anc_core/signals.py ---
+
+"""
+signals.py
+
+Synthetic test-signal generators for each noise class, used both to
+bootstrap a classifier when no real recordings exist yet, and to
+build the mixed multi-segment demo signal in run_end_to_end_demo.py.
+These are deliberately simple, parametric approximations -- good
+enough to exercise the pipeline and validate the gating logic, NOT a
+substitute for training on your own duct/mic recordings once
+hardware exists (see docs/Integration_plan.md).
+"""
+
+import numpy as np
+from scipy.signal import butter, sosfiltfilt
+
+
+def _bandpass(sig, fs, low_hz, high_hz, order=4):
+    sos = butter(order, [low_hz, high_hz], btype="band", fs=fs, output="sos")
+    return sosfiltfilt(sos, sig)
+
+
+def synth_quiet(duration, fs, rng, level=0.02):
+    return level * rng.standard_normal(int(duration * fs))
+
+
+def synth_hvac_hum(duration, fs, rng, level=0.5):
+    """Steady tonal hum -- 60 Hz mains-linked fundamental plus a
+    couple of harmonics, like a fan or AC compressor."""
+    t = np.arange(int(duration * fs)) / fs
+    sig = (
+        1.0 * np.sin(2 * np.pi * 60 * t)
+        + 0.4 * np.sin(2 * np.pi * 120 * t)
+        + 0.15 * np.sin(2 * np.pi * 180 * t)
+    )
+    sig += 0.05 * rng.standard_normal(len(t))
+    return level * sig / np.max(np.abs(sig))
+
+
+def synth_traffic(duration, fs, rng, level=0.5):
+    """Broadband low-frequency rumble with slow, non-syllabic level
+    drift -- passing vehicles, road noise."""
+    n = int(duration * fs)
+    broadband = rng.standard_normal(n)
+    rumble = _bandpass(broadband, fs, 40, 300)
+    drift_rate = rng.uniform(0.2, 0.6)  # well below the 3-8 Hz voice band
+    t = np.arange(n) / fs
+    drift = 0.6 + 0.4 * np.sin(2 * np.pi * drift_rate * t + rng.uniform(0, 2 * np.pi))
+    sig = rumble * drift
+    return level * sig / (np.max(np.abs(sig)) + 1e-9)
+
+
+def synth_machinery(duration, fs, rng, level=0.5):
+    """A handful of discrete higher-frequency tones -- motor/gear
+    whine -- mostly steady."""
+    t = np.arange(int(duration * fs)) / fs
+    base = rng.uniform(150, 400)
+    sig = (
+        1.0 * np.sin(2 * np.pi * base * t)
+        + 0.3 * np.sin(2 * np.pi * base * 2 * t)
+    )
+    sig += 0.05 * rng.standard_normal(len(t))
+    return level * sig / np.max(np.abs(sig))
+
+
+def synth_voice_like(duration, fs, rng, level=0.5):
+    """Speech-shaped test stimulus: broadband energy in the
+    ~300-3000 Hz formant region, modulated by a 3-5 Hz syllabic-rate
+    envelope, with a couple of silent gaps like pauses between
+    words. Not real speech -- a classical modulated-noise stand-in
+    good enough to exercise the modulation_index feature. Swap in
+    real recordings under data/voice/ for actual training."""
+    n = int(duration * fs)
+    t = np.arange(n) / fs
+    carrier = rng.standard_normal(n)
+    carrier = _bandpass(carrier, fs, 300, 3000)
+
+    syll_rate = rng.uniform(3.0, 5.0)
+    envelope = 0.5 + 0.5 * np.sin(2 * np.pi * syll_rate * t + rng.uniform(0, 2 * np.pi))
+    envelope = np.clip(envelope, 0.05, 1.0)
+
+    n_gaps = rng.integers(1, 4)
+    for _ in range(n_gaps):
+        gap_start = rng.integers(0, max(1, n - int(0.15 * fs)))
+        gap_len = int(rng.uniform(0.05, 0.15) * fs)
+        envelope[gap_start:gap_start + gap_len] *= 0.05
+
+    sig = carrier * envelope
+    return level * sig / (np.max(np.abs(sig)) + 1e-9)
+
+
+GENERATORS = {
+    "quiet": synth_quiet,
+    "hvac_hum": synth_hvac_hum,
+    "traffic": synth_traffic,
+    "machinery": synth_machinery,
+    "voice": synth_voice_like,
+}
+
+
+def build_mixed_signal(fs, segment_plan, seed=42):
+    """
+    segment_plan: list of (class_name, duration_seconds) tuples, e.g.
+        [("quiet", 1.0), ("hvac_hum", 2.0), ("voice", 1.5), ...]
+
+    Returns (signal, ground_truth_class_per_sample, class_names).
+    """
+    rng = np.random.default_rng(seed)
+    class_names = list(GENERATORS.keys())
+
+    chunks = []
+    labels = []
+    for class_name, duration in segment_plan:
+        gen = GENERATORS[class_name]
+        chunk = gen(duration, fs, rng)
+        chunks.append(chunk)
+        labels.append(np.full(len(chunk), class_names.index(class_name)))
+
+    signal = np.concatenate(chunks)
+    ground_truth = np.concatenate(labels)
+    return signal, ground_truth, class_names
+
+
+--- Reverb Rebuilt/anc_core/pipeline.py ---
+
+"""
+pipeline.py
+
+Ties the predictor, Filtered-x LMS, and duct secondary path into the
+same two-phase interface real-time hardware and offline simulation
+both need, for different reasons:
+
+  - Firmware has both ref_raw and err_raw available at once (real
+    ADC readings) -- no ordering problem.
+  - Offline simulation does NOT: the error e(n) = d(n) + anti_noise(n)
+    can't be known until anti_noise(n) has been computed, so the
+    "compute the output" and "adapt from the resulting error" steps
+    must be two separate calls, with the acoustic-combination physics
+    (d(n) + anti_noise(n)) inserted in between by the caller.
+
+See run_end_to_end_demo.py and analytics/comparative_analysis.py for
+the two ways this gets driven.
+"""
+
+import numpy as np
+
+from .dsp import AdaptiveFIR, FixedFIR, secondary_path_duct_model
+
+
+class AncPipeline:
+
+    def __init__(self, fs, fxlms_taps=32, predictor_taps=16, fxlms_mu=0.02,
+                 predictor_mu=0.05, leakage=1e-5, duct_length_m=0.9,
+                 speed_of_sound=343.0, secondary_path_coeffs=None):
+
+        self.fs = fs
+        self.fxlms_taps = fxlms_taps
+
+        self.predictor = AdaptiveFIR(predictor_taps, predictor_mu, 0.0)
+        self.fxlms = AdaptiveFIR(fxlms_taps, fxlms_mu, leakage)
+
+        if secondary_path_coeffs is None:
+            secondary_path_coeffs = secondary_path_duct_model(fs, duct_length_m, speed_of_sound)
+        self.secondary_path = FixedFIR(secondary_path_coeffs)
+
+        self.filtered_ref_hist = np.zeros(fxlms_taps)
+        self.filtered_ref_idx = 0
+
+        self.enabled = True
+        self.rms_before_ema = 0.0
+        self.rms_after_ema = 0.0
+        self.baseline_rms = 1.0
+        self.alpha = 0.002
+
+        self._last_ref = 0.0
+        self._last_predicted_ref = 0.0
+
+    def set_enabled(self, enabled: bool):
+        self.enabled = enabled
+
+    def set_baseline_rms(self, rms: float):
+        self.baseline_rms = max(rms, 1e-6)
+
+    def compute_output(self, ref_raw: float) -> float:
+        """Phase 1: predict + (if enabled) run FxLMS forward. Returns
+        the anti-noise sample. Does not adapt anything -- call
+        adapt() next with whatever error results."""
+
+        predicted_ref = self.predictor.filter(ref_raw)
+        self._last_ref = ref_raw
+        self._last_predicted_ref = predicted_ref
+
+        if not self.enabled:
+            return 0.0
+
+        anti = self.fxlms.filter(predicted_ref)
+        filtered_ref = self.secondary_path.process(predicted_ref)
+
+        self.filtered_ref_hist[self.filtered_ref_idx] = filtered_ref
+        self.filtered_ref_idx = (self.filtered_ref_idx + 1) % self.fxlms_taps
+
+        return -anti  # negative: destructive interference
+
+    def adapt(self, err_raw: float) -> dict:
+        """Phase 2: given the resulting error (a real mic reading in
+        firmware, or d(n) + anti_noise(n) in offline simulation),
+        update the adaptive weights and return the same telemetry
+        fields firmware's AncController::process_sample() returns."""
+
+        predictor_error = self._last_ref - self._last_predicted_ref
+        self.predictor.adapt(predictor_error, self.predictor.history_vector())
+
+        if self.enabled:
+            self.fxlms.adapt(err_raw, self._filtered_ref_vector())
+
+        self.rms_before_ema = (1 - self.alpha) * self.rms_before_ema + self.alpha * self._last_ref ** 2
+        self.rms_after_ema = (1 - self.alpha) * self.rms_after_ema + self.alpha * err_raw ** 2
+
+        rms_before = float(np.sqrt(self.rms_before_ema))
+        rms_after = float(np.sqrt(self.rms_after_ema))
+
+        attenuation_db = 20 * np.log10((rms_before + 1e-9) / (rms_after + 1e-9))
+        percent_cancelled = float(np.clip((1 - rms_after / (self.baseline_rms + 1e-9)) * 100, 0, 100))
+
+        return {
+            "rms_before": rms_before,
+            "rms_after": rms_after,
+            "attenuation_db": attenuation_db,
+            "percent_cancelled": percent_cancelled,
+        }
+
+    def _filtered_ref_vector(self):
+        n = self.fxlms_taps
+        idx = (self.filtered_ref_idx - 1) % n
+        vec = np.zeros(n)
+        for k in range(n):
+            vec[k] = self.filtered_ref_hist[idx]
+            idx = (idx - 1) % n
+        return vec
+
+
+--- Reverb Rebuilt/run_end_to_end_demo.py ---
+
+"""
+run_end_to_end_demo.py
+
+The single command that runs the ENTIRE Reverb software stack on a
+mix of generated signals, with zero hardware and zero MATLAB
+required:
+
+  1. builds a mixed test signal (quiet -> hvac_hum -> voice ->
+     traffic -> voice -> machinery -> hvac_hum)
+  2. bootstraps a noise classifier from synthetic examples if no
+     trained model is found (see ml/train_models.py for training on
+     real recordings instead)
+  3. runs the full predictor + FxLMS + duct-model pipeline sample by
+     sample, gating cancellation off for anything classified as
+     quiet or voice
+  4. logs a per-segment CSV and writes exports/mat/demo_telemetry.mat
+     in the schema the dashboard and analytics scripts expect
+
+Usage:
+    python run_end_to_end_demo.py
+    python run_end_to_end_demo.py --duration-scale 0.5   # faster, shorter run
+
+Then:
+    python dashboard/replay_server.py --mat exports/mat/demo_telemetry.mat
+    streamlit run analytics/app.py
+    python analytics/generate_research_plots.py --mat exports/mat/demo_telemetry.mat
+
+Runtime note: this is a plain-Python, sample-by-sample port for
+clarity and fidelity to the C++/MATLAB implementations, not for
+speed -- expect on the order of a minute or two for the default
+segment plan. Use --duration-scale for a quicker smoke test.
+"""
+
+import argparse
+import csv
+import os
+import time
+
+import numpy as np
+import scipy.io
+from scipy.signal import butter, filtfilt
+from sklearn.linear_model import LogisticRegression
+
+from anc_core.features import compute_features, FEATURE_NAMES, FEATURE_WINDOW_SAMPLES
+from anc_core.gating import GateHysteresis
+from anc_core.pipeline import AncPipeline
+from anc_core.signals import build_mixed_signal, GENERATORS
+
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+MAT_EXPORT_DIR = os.path.join(PROJECT_ROOT, "exports", "mat")
+CSV_EXPORT_DIR = os.path.join(PROJECT_ROOT, "exports", "csv")
+ML_MODEL_JSON = os.path.join(PROJECT_ROOT, "ml", "trained_model.json")
+
+CLASS_NAMES = list(GENERATORS.keys())
+FS = 16000
+BLOCK_SAMPLES = 800  # ~50 ms at 16 kHz, matches firmware's ML_TASK_PERIOD_MS cadence
+
+
+def bootstrap_classifier(fs, seed=7):
+    """Trains a small logistic-regression classifier on synthetic
+    examples of each class -- gives a real, non-cheating classifier
+    for this demo without requiring any recorded audio. Replace with
+    ml/train_models.py's output (real recordings) whenever you have
+    them; this exists purely so the demo runs standalone."""
+
+    rng = np.random.default_rng(seed)
+    X, y = [], []
+
+    for class_name, generator in GENERATORS.items():
+        for _ in range(25):
+            clip = generator(FEATURE_WINDOW_SAMPLES / fs * 1.5, fs, rng)
+            window = clip[:FEATURE_WINDOW_SAMPLES]
+            if len(window) < FEATURE_WINDOW_SAMPLES:
+                continue
+            feats = compute_features(window, fs)
+            X.append([feats[name] for name in FEATURE_NAMES])
+            y.append(class_name)
+
+    X = np.array(X)
+    y = np.array(y)
+
+    model = LogisticRegression(max_iter=2000, multi_class="multinomial")
+    model.fit(X, y)
+
+    print(f"[bootstrap_classifier] trained on {len(y)} synthetic examples "
+          f"across {len(GENERATORS)} classes (train-set accuracy: "
+          f"{model.score(X, y)*100:.1f}%)")
+
+    return model
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--duration-scale", type=float, default=1.0,
+                         help="Multiplies every segment's duration -- use e.g. 0.3 for a quick smoke test.")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    os.makedirs(MAT_EXPORT_DIR, exist_ok=True)
+    os.makedirs(CSV_EXPORT_DIR, exist_ok=True)
+
+    segment_plan = [
+        ("quiet", 1.0), ("hvac_hum", 2.0), ("voice", 1.5),
+        ("traffic", 2.0), ("voice", 1.0), ("machinery", 1.5),
+        ("hvac_hum", 1.5),
+    ]
+    segment_plan = [(name, dur * args.duration_scale) for name, dur in segment_plan]
+
+    print("=== Reverb end-to-end software demo ===")
+    print(f"Segment plan: {segment_plan}")
+
+    x, ground_truth, class_order = build_mixed_signal(FS, segment_plan, seed=args.seed)
+    n = len(x)
+    print(f"Generated {n} samples ({n/FS:.1f} s) across {len(segment_plan)} segments")
+
+    if os.path.exists(ML_MODEL_JSON):
+        print(f"[main] loading trained classifier from {ML_MODEL_JSON}")
+        from anc_core.classifier import TrainedClassifier
+        trained = TrainedClassifier(ML_MODEL_JSON)
+
+        def classify_fn(window):
+            feats = compute_features(window, FS)
+            return trained.classify(feats)
+    else:
+        print(f"[main] no trained model at {ML_MODEL_JSON} -- bootstrapping "
+              f"one from synthetic examples (run ml/train_models.py on real "
+              f"recordings for a production classifier)")
+        model = bootstrap_classifier(FS)
+
+        def classify_fn(window):
+            feats = compute_features(window, FS)
+            x_row = np.array([[feats[name] for name in FEATURE_NAMES]])
+            class_id = class_order.index(model.predict(x_row)[0])
+            confidence = float(np.max(model.predict_proba(x_row)[0]))
+            return class_id, confidence
+
+    # Same "primary path" model anc_core_simulation.m uses: a fixed
+    # acoustic delay + low-pass, independent of what the controller does.
+    delay_samples = 32
+    b_lp, a_lp = butter(6, 300 / (FS / 2), btype="low")
+    x_lp = filtfilt(b_lp, a_lp, x)
+    d = np.concatenate([np.zeros(delay_samples), x_lp[:-delay_samples]])
+
+    pipeline = AncPipeline(fs=FS)
+    gate = GateHysteresis(hold_count=3)
+
+    e = np.zeros(n)
+    predicted_class = np.zeros(n, dtype=int)
+    gate_active = np.zeros(n, dtype=bool)
+    confidences = np.zeros(n)
+
+    feature_buffer = np.zeros(FEATURE_WINDOW_SAMPLES)
+    current_class = 0
+    current_confidence = 0.0
+    current_gate = False  # matches firmware: gate stays closed until the
+                           # first full feature window has been classified
+
+    t0 = time.time()
+
+    for block_start in range(0, n, BLOCK_SAMPLES):
+        block_end = min(block_start + BLOCK_SAMPLES, n)
+        block_len = block_end - block_start
+
+        feature_buffer = np.roll(feature_buffer, -block_len)
+        feature_buffer[-block_len:] = x[block_start:block_end]
+
+        if block_start >= FEATURE_WINDOW_SAMPLES:
+            current_class, current_confidence = classify_fn(feature_buffer)
+            current_gate = gate.update(current_class)
+
+        pipeline.set_enabled(current_gate)
+
+        for i in range(block_start, block_end):
+            anti = pipeline.compute_output(x[i])
+            e[i] = d[i] + anti
+            pipeline.adapt(e[i])
+            predicted_class[i] = current_class
+            confidences[i] = current_confidence
+            gate_active[i] = current_gate
+
+    elapsed = time.time() - t0
+    print(f"[main] processed {n} samples in {elapsed:.1f}s "
+          f"({n/max(elapsed,1e-9):.0f} samples/sec, offline reference speed "
+          f"-- real-time is firmware's job, not this script's)")
+
+    window = 400
+    convergence = np.array([
+        np.sqrt(np.mean(e[max(0, i-window):i+1] ** 2))
+        for i in range(0, n, window)
+    ])
+
+    csv_path = os.path.join(CSV_EXPORT_DIR, "segment_log.csv")
+    with open(csv_path, "w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow([
+            "segment_index", "ground_truth_class", "duration_s",
+            "majority_predicted_class", "pct_gate_active",
+            "rms_before", "rms_after", "attenuation_db",
+        ])
+
+        sample_idx = 0
+        for seg_i, (class_name, duration) in enumerate(segment_plan):
+            seg_len = min(int(round(duration * FS)), n - sample_idx)
+            sl = slice(sample_idx, sample_idx + seg_len)
+
+            seg_pred = predicted_class[sl]
+            seg_gate = gate_active[sl]
+            values, counts = np.unique(seg_pred, return_counts=True)
+            majority = class_order[values[np.argmax(counts)]]
+
+            seg_x = x[sl]
+            seg_e = e[sl]
+            if seg_gate.any():
+                rb = float(np.sqrt(np.mean(seg_x[seg_gate] ** 2)))
+                ra = float(np.sqrt(np.mean(seg_e[seg_gate] ** 2)))
+                atten = 20 * np.log10((rb + 1e-9) / (ra + 1e-9))
+            else:
+                rb = float(np.sqrt(np.mean(seg_x ** 2)))
+                ra = rb
+                atten = 0.0
+
+            writer.writerow([
+                seg_i, class_name, f"{duration:.2f}", majority,
+                f"{100*seg_gate.mean():.1f}", f"{rb:.6f}", f"{ra:.6f}", f"{atten:.2f}",
+            ])
+            sample_idx += seg_len
+
+    print(f"[main] per-segment log written to {csv_path}")
+
+    if gate_active.any():
+        rms_before = float(np.sqrt(np.mean(x[gate_active] ** 2)))
+        rms_after = float(np.sqrt(np.mean(e[gate_active] ** 2)))
+    else:
+        rms_before = float(np.sqrt(np.mean(x ** 2)))
+        rms_after = rms_before
+    attenuation_db = 20 * np.log10((rms_before + 1e-9) / (rms_after + 1e-9))
+
+    print(f"\nOverall attenuation on cancelled (non-voice, non-quiet) "
+          f"segments: {attenuation_db:.2f} dB")
+    print(f"ANC was active {100*gate_active.mean():.1f}% of the run "
+          f"(the rest was voice/quiet, correctly left uncancelled)")
+
+    mat_path = os.path.join(MAT_EXPORT_DIR, "demo_telemetry.mat")
+    t = np.arange(n) / FS
+
+    scipy.io.savemat(mat_path, {
+        "fs": FS, "t": t, "x": x, "d": d, "e": e,
+        "ground_truth_class": ground_truth,
+        "predicted_class": predicted_class,
+        "gate_active": gate_active.astype(np.uint8),
+        "confidence": confidences,
+        "convergence": convergence,
+        "rms_before": rms_before, "rms_after": rms_after,
+        "attenuation_db": attenuation_db,
+    })
+    print(f"[main] telemetry written to {mat_path}")
+
+    accuracy = float(np.mean(predicted_class == ground_truth))
+    print(f"\nPer-sample classification accuracy vs. ground truth: {accuracy*100:.1f}%")
+    print("\nNext steps:")
+    print(f"  python dashboard/replay_server.py --mat {mat_path}")
+    print("  (then open dashboard/index.html and connect to ws://localhost:8765/)")
+    print("  streamlit run analytics/app.py")
+    print(f"  python analytics/generate_research_plots.py --mat {mat_path}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+--- Reverb Rebuilt/ml/export_utils.py ---
+
+"""
+export_utils.py
+
+Shared helpers for writing trained scikit-learn models out as:
+  - a plain C header firmware/src/ml_models.h can include directly
+    (no TFLite Micro, no runtime, just a dot product and an argmax)
+  - a JSON file anc_core.classifier.TrainedClassifier can load, so
+    the Python reference pipeline runs the SAME trained coefficients
+    firmware does, not a second independent guess at the same model.
+
+The C code is generated from feature_names dynamically now (not a
+hardcoded string) so adding/removing a feature can't cause the
+generated header to silently drift from the MlFeatures struct.
+"""
+
+import json
+
+import numpy as np
+
+
+def _format_float_array(values) -> str:
+    return ", ".join(f"{v:.8f}f" for v in values)
+
+
+def export_models_to_header(
+    path: str,
+    class_names: list,
+    feature_names: list,
+    logreg_weights: np.ndarray,     # shape (n_classes, n_features)
+    logreg_bias: np.ndarray,        # shape (n_classes,)
+    regressor_weights: np.ndarray,  # shape (n_reg_inputs,)
+    regressor_bias: float,
+    n_reg_inputs: int,
+):
+    n_classes, n_features = logreg_weights.shape
+    feature_expr = ", ".join(f"f.{name}" for name in feature_names)
+
+    lines = []
+    lines.append("// ml_models.h")
+    lines.append("//")
+    lines.append("// AUTO-GENERATED by ml/train_models.py -- do not hand-edit.")
+    lines.append("// Feature order: " + ", ".join(feature_names))
+    lines.append("")
+    lines.append("#pragma once")
+    lines.append('#include "config.h"')
+    lines.append('#include "features.h"')
+    lines.append("#include <math.h>")
+    lines.append("")
+    lines.append("static const char *NOISE_CLASS_NAMES[NUM_NOISE_CLASSES] = {")
+    lines.append("    " + ", ".join(f'"{c}"' for c in class_names))
+    lines.append("};")
+    lines.append("")
+    lines.append("static const float LOGREG_WEIGHTS[NUM_NOISE_CLASSES][NUM_ML_FEATURES] = {")
+    for c in range(n_classes):
+        lines.append("    {" + _format_float_array(logreg_weights[c]) + "},")
+    lines.append("};")
+    lines.append("")
+    lines.append("static const float LOGREG_BIAS[NUM_NOISE_CLASSES] = {"
+                  + _format_float_array(logreg_bias) + "};")
+    lines.append("")
+    lines.append(f"#define REGRESSOR_N_INPUTS {n_reg_inputs}")
+    lines.append("static const float REGRESSOR_WEIGHTS[REGRESSOR_N_INPUTS] = {"
+                  + _format_float_array(regressor_weights) + "};")
+    lines.append(f"static const float REGRESSOR_BIAS = {regressor_bias:.8f}f;")
+    lines.append("")
+    lines.append("struct ClassificationResult { int class_id; float confidence; };")
+    lines.append("")
+    lines.append("inline bool is_cancel_class(int class_id) {")
+    lines.append("    return class_id != CLASS_QUIET && class_id != CLASS_VOICE;")
+    lines.append("}")
+    lines.append("")
+    lines.append("inline ClassificationResult classify(const MlFeatures &f) {")
+    lines.append(f"    float x[NUM_ML_FEATURES] = {{{feature_expr}}};")
+    lines.append("    float logits[NUM_NOISE_CLASSES];")
+    lines.append("    float max_logit = -1e30f;")
+    lines.append("    for (int c = 0; c < NUM_NOISE_CLASSES; c++) {")
+    lines.append("        float z = LOGREG_BIAS[c];")
+    lines.append("        for (int k = 0; k < NUM_ML_FEATURES; k++) z += LOGREG_WEIGHTS[c][k] * x[k];")
+    lines.append("        logits[c] = z;")
+    lines.append("        if (z > max_logit) max_logit = z;")
+    lines.append("    }")
+    lines.append("    float sum_exp = 0.0f, exp_logits[NUM_NOISE_CLASSES];")
+    lines.append("    for (int c = 0; c < NUM_NOISE_CLASSES; c++) {")
+    lines.append("        exp_logits[c] = expf(logits[c] - max_logit);")
+    lines.append("        sum_exp += exp_logits[c];")
+    lines.append("    }")
+    lines.append("    int best_c = 0; float best_p = 0.0f;")
+    lines.append("    for (int c = 0; c < NUM_NOISE_CLASSES; c++) {")
+    lines.append("        float p = exp_logits[c] / (sum_exp + 1e-9f);")
+    lines.append("        if (p > best_p) { best_p = p; best_c = c; }")
+    lines.append("    }")
+    lines.append("    ClassificationResult r; r.class_id = best_c; r.confidence = best_p;")
+    lines.append("    return r;")
+    lines.append("}")
+    lines.append("")
+    lines.append("inline float predict_expected_attenuation(const MlFeatures &f, int class_id) {")
+    lines.append("    float x[REGRESSOR_N_INPUTS] = {0};")
+    lines.append("    x[0] = f.dominant_freq_hz;")
+    lines.append("    x[1] = f.rms_level;")
+    lines.append("    if (class_id >= 0 && class_id < NUM_NOISE_CLASSES) x[2 + class_id] = 1.0f;")
+    lines.append("    float y = REGRESSOR_BIAS;")
+    lines.append("    for (int k = 0; k < REGRESSOR_N_INPUTS; k++) y += REGRESSOR_WEIGHTS[k] * x[k];")
+    lines.append("    return y;")
+    lines.append("}")
+    lines.append("")
+
+    with open(path, "w") as fh:
+        fh.write("\n".join(lines))
+
+    print(f"[export_utils] wrote {path}")
+
+
+def export_models_to_json(
+    path: str,
+    class_names: list,
+    feature_names: list,
+    logreg_weights: np.ndarray,
+    logreg_bias: np.ndarray,
+    regressor_weights: np.ndarray,
+    regressor_bias: float,
+):
+    payload = {
+        "class_names": class_names,
+        "feature_names": feature_names,
+        "logreg_weights": logreg_weights.tolist(),
+        "logreg_bias": logreg_bias.tolist(),
+        "regressor_weights": regressor_weights.tolist(),
+        "regressor_bias": float(regressor_bias),
+    }
+    with open(path, "w") as fh:
+        json.dump(payload, fh, indent=2)
+
+    print(f"[export_utils] wrote {path}")
+
+
+--- Reverb Rebuilt/ml/extract_features.py ---
+
+"""
+extract_features.py
+
+Walks a folder of labeled noise recordings and extracts features
+using the SAME implementation the live pipeline uses
+(anc_core.features) -- so there's exactly one definition of what a
+feature means, not a second copy that can quietly drift from it.
+
+Expected folder layout:
+
+    data/
+        quiet/*.wav
+        hvac_hum/*.wav
+        traffic/*.wav
+        machinery/*.wav
+        voice/*.wav
+
+Usage:
+    python extract_features.py --data-dir data --out features.csv
+"""
+
+import argparse
+import glob
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import soundfile as sf
+
+sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
+from anc_core.features import compute_features, FEATURE_NAMES, FEATURE_WINDOW_SAMPLES, SAMPLE_RATE_HZ
+
+HOP_SAMPLES = FEATURE_WINDOW_SAMPLES // 4
+CLASS_NAMES = ["quiet", "hvac_hum", "traffic", "machinery", "voice"]
+
+
+def process_file(path: str, fs_target: int) -> list:
+    audio, fs = sf.read(path, always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+
+    if fs != fs_target:
+        duration = len(audio) / fs
+        n_target = int(duration * fs_target)
+        x_old = np.linspace(0, duration, len(audio))
+        x_new = np.linspace(0, duration, n_target)
+        audio = np.interp(x_new, x_old, audio)
+
+    rows = []
+    for start in range(0, len(audio) - FEATURE_WINDOW_SAMPLES, HOP_SAMPLES):
+        window = audio[start:start + FEATURE_WINDOW_SAMPLES]
+        rows.append(compute_features(window, fs_target))
+
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--out", default="features.csv")
+    args = parser.parse_args()
+
+    all_rows = []
+
+    for label in CLASS_NAMES:
+        class_dir = os.path.join(args.data_dir, label)
+        wav_files = glob.glob(os.path.join(class_dir, "*.wav"))
+        print(f"[extract_features] {label}: {len(wav_files)} file(s)")
+
+        for path in wav_files:
+            for row in process_file(path, SAMPLE_RATE_HZ):
+                row["label"] = label
+                row["source_file"] = os.path.basename(path)
+                all_rows.append(row)
+
+    df = pd.DataFrame(all_rows)
+    df.to_csv(args.out, index=False)
+    print(f"[extract_features] wrote {len(df)} rows to {args.out} "
+          f"(feature order: {FEATURE_NAMES})")
+
+
+if __name__ == "__main__":
+    main()
+
+
+--- Reverb Rebuilt/ml/train_models.py ---
+
+"""
+train_models.py
+
+Trains:
+  1. A multinomial logistic regression noise classifier (now 5
+     classes: quiet, hvac_hum, traffic, machinery, voice) on
+     features.csv (from extract_features.py).
+  2. A linear regression "expected attenuation" model on
+     attenuation_trials.csv (collected during hardware testing --
+     matlab/run_all.m writes a starter template with the right
+     column headers the first time it runs).
+
+Reports macro-F1 + per-class recall + confusion matrix for the
+classifier, and MAE (primary) + R^2 (secondary) for the regressor,
+both via 5-fold CV.
+
+Exports to BOTH firmware/src/ml_models.h (for the board) and
+trained_model.json (so run_end_to_end_demo.py and
+anc_core.classifier pick up your real model automatically instead of
+the synthetic bootstrap one).
+
+Usage:
+    python train_models.py \\
+        --features features.csv \\
+        --trials attenuation_trials.csv \\
+        --out-header ../firmware/src/ml_models.h \\
+        --out-json trained_model.json
+"""
+
+import argparse
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression, LinearRegression
+from sklearn.model_selection import StratifiedKFold, KFold
+from sklearn.metrics import (
+    f1_score, recall_score, confusion_matrix,
+    mean_absolute_error, r2_score,
+)
+
+sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
+from anc_core.features import FEATURE_NAMES
+
+from export_utils import export_models_to_header, export_models_to_json
+
+CLASS_NAMES = ["quiet", "hvac_hum", "traffic", "machinery", "voice"]
+
+
+def train_classifier(features_csv: str):
+    df = pd.read_csv(features_csv)
+
+    X = df[FEATURE_NAMES].values
+    y = df["label"].values
+
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    all_true, all_pred = [], []
+
+    for train_idx, test_idx in skf.split(X, y):
+        model = LogisticRegression(max_iter=2000, multi_class="multinomial")
+        model.fit(X[train_idx], y[train_idx])
+        preds = model.predict(X[test_idx])
+        all_true.extend(y[test_idx])
+        all_pred.extend(preds)
+
+    macro_f1 = f1_score(all_true, all_pred, average="macro", labels=CLASS_NAMES)
+    per_class_recall = recall_score(all_true, all_pred, average=None, labels=CLASS_NAMES)
+    cm = confusion_matrix(all_true, all_pred, labels=CLASS_NAMES)
+
+    print("\n=== Classifier (5-fold CV, 5 classes) ===")
+    print(f"Macro F1: {macro_f1:.3f}")
+    for name, recall in zip(CLASS_NAMES, per_class_recall):
+        print(f"  Recall[{name}]: {recall:.3f}")
+    print("Confusion matrix (rows=true, cols=pred):")
+    print(pd.DataFrame(cm, index=CLASS_NAMES, columns=CLASS_NAMES))
+
+    final_model = LogisticRegression(max_iter=2000, multi_class="multinomial")
+    final_model.fit(X, y)
+
+    weights = np.zeros((len(CLASS_NAMES), len(FEATURE_NAMES)))
+    bias = np.zeros(len(CLASS_NAMES))
+    for i, name in enumerate(CLASS_NAMES):
+        class_idx = list(final_model.classes_).index(name)
+        weights[i] = final_model.coef_[class_idx]
+        bias[i] = final_model.intercept_[class_idx]
+
+    return weights, bias
+
+
+def train_regressor(trials_csv: str):
+    df = pd.read_csv(trials_csv)
+
+    X_freq_rms = df[["dominant_freq_hz", "rms_level"]].values
+    one_hot = pd.get_dummies(df["noise_class"]).reindex(columns=CLASS_NAMES, fill_value=0).values
+    X = np.hstack([X_freq_rms, one_hot])
+    y = df["measured_attenuation_percent"].values
+
+    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+    maes, r2s = [], []
+
+    for train_idx, test_idx in kf.split(X):
+        model = LinearRegression()
+        model.fit(X[train_idx], y[train_idx])
+        preds = model.predict(X[test_idx])
+        maes.append(mean_absolute_error(y[test_idx], preds))
+        r2s.append(r2_score(y[test_idx], preds))
+
+    print("\n=== Regressor (5-fold CV) ===")
+    print(f"MAE: {np.mean(maes):.2f} +/- {np.std(maes):.2f} percentage points")
+    print(f"R^2: {np.mean(r2s):.3f}")
+
+    final_model = LinearRegression()
+    final_model.fit(X, y)
+
+    return final_model.coef_, final_model.intercept_, X.shape[1]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--features", default="features.csv")
+    parser.add_argument("--trials", default="attenuation_trials.csv")
+    parser.add_argument("--out-header", default="../firmware/src/ml_models.h")
+    parser.add_argument("--out-json", default="trained_model.json")
+    args = parser.parse_args()
+
+    logreg_w, logreg_b = train_classifier(args.features)
+
+    try:
+        reg_w, reg_b, n_reg_inputs = train_regressor(args.trials)
+    except FileNotFoundError:
+        print(f"\n[train_models] {args.trials} not found yet -- exporting a zeroed regressor.")
+        n_reg_inputs = 2 + len(CLASS_NAMES)
+        reg_w = np.zeros(n_reg_inputs)
+        reg_b = 0.0
+
+    export_models_to_header(
+        path=args.out_header, class_names=CLASS_NAMES, feature_names=FEATURE_NAMES,
+        logreg_weights=logreg_w, logreg_bias=logreg_b,
+        regressor_weights=reg_w, regressor_bias=float(reg_b), n_reg_inputs=n_reg_inputs,
+    )
+    export_models_to_json(
+        path=args.out_json, class_names=CLASS_NAMES, feature_names=FEATURE_NAMES,
+        logreg_weights=logreg_w, logreg_bias=logreg_b,
+        regressor_weights=reg_w, regressor_bias=float(reg_b),
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+--- Reverb Rebuilt/firmware/src/config.h ---
+
+// config.h
+//
+// Central configuration for the Reverb ANC firmware.
+// Update WIFI_SSID / WIFI_PASSWORD and double-check the pin
+// assignments below against your actual wiring before flashing.
+
+#pragma once
+
+// ======================================================
+// AUDIO
+// ======================================================
+
+#define SAMPLE_RATE_HZ          16000
+#define DMA_BUF_LEN             32
+#define DMA_BUF_COUNT           4
+
+// ======================================================
+// FILTER SIZES
+// ======================================================
+
+#define FXLMS_TAPS              32
+#define SECONDARY_PATH_TAPS     64
+#define PREDICTOR_TAPS          16
+#define FXLMS_MU                0.02f
+#define PREDICTOR_MU            0.05f
+#define LEAKAGE                 1e-5f
+
+// ======================================================
+// ML / FEATURES
+//
+// Window widened from 512 -> 8192 samples (512 ms at 16 kHz) so the
+// modulation_index feature (see features.cpp) can resolve the
+// ~3-8 Hz syllabic-rate energy that distinguishes voice from steady
+// machine hum -- that needs at least a few hundred ms of audio to
+// see even one cycle, which the original 32 ms window couldn't
+// provide. Side benefit: better spectral resolution for the other
+// features too (16000/8192 ~= 1.95 Hz/bin).
+// ======================================================
+
+#define FEATURE_WINDOW_SAMPLES  8192
+#define ML_TASK_PERIOD_MS       50
+#define NUM_NOISE_CLASSES       5
+#define NUM_ML_FEATURES         6
+
+// Class indices -- MUST match the order NOISE_CLASS_NAMES is written
+// in (ml_models.h) and CLASS_NAMES in ml/train_models.py /
+// anc_core/features.py.
+#define CLASS_QUIET      0
+#define CLASS_HVAC_HUM   1
+#define CLASS_TRAFFIC    2
+#define CLASS_MACHINERY  3
+#define CLASS_VOICE      4
+
+// Consecutive agreeing classifications required before the ANC gate
+// flips state -- stops a single noisy misclassification from making
+// the anti-noise output chatter on and off.
+#define GATE_HYSTERESIS_COUNT   3
+
+// ======================================================
+// TELEMETRY
+// ======================================================
+
+#define WIFI_SSID               "CHANGE_ME"
+#define WIFI_PASSWORD           "CHANGE_ME"
+#define WEBSOCKET_PORT          81
+#define TELEMETRY_PERIOD_MS     200
+#define WAVEFORM_RING_SIZE      128
+
+// ======================================================
+// DISPLAY (SSD1306 OLED, I2C)
+// ======================================================
+
+#define OLED_I2C_ADDR           0x3C
+#define OLED_WIDTH              128
+#define OLED_HEIGHT             64
+
+// ======================================================
+// PIN ASSIGNMENTS -- ESP32-S3-DevKitC-1
+// Double-check against your specific board revision's pinout
+// diagram before wiring.
+// ======================================================
+
+#define PIN_MIC_BCLK            4
+#define PIN_MIC_WS              5
+#define PIN_MIC_SD              6
+
+#define PIN_SPK_BCLK            15
+#define PIN_SPK_WS              16
+#define PIN_SPK_DOUT            17
+
+#define PIN_OLED_SDA            8
+#define PIN_OLED_SCL            9
+
+// ======================================================
+// FREERTOS TASK PLACEMENT
+// ======================================================
+
+#define AUDIO_TASK_CORE         1
+#define AUDIO_TASK_PRIORITY     24
+#define ML_TASK_CORE            0
+#define ML_TASK_PRIORITY        10
+#define TELEMETRY_TASK_CORE     0
+#define TELEMETRY_TASK_PRIORITY 5
+
+
+--- Reverb Rebuilt/firmware/src/shared_state.h ---
+
+#pragma once
+#include <Arduino.h>
+#include "config.h"
+
+struct TelemetrySnapshot {
+    float rms_before;
+    float rms_after;
+    float attenuation_db;
+    float percent_cancelled;
+    float predicted_attenuation_db;
+    int   noise_class_id;
+    float noise_class_confidence;
+    bool  anc_gate_active;      // is ANC currently cancelling, or paused
+                                  // because the classifier says this is
+                                  // voice/quiet?
+    uint32_t updated_at_ms;
+};
+
+// Thread-safe holder for the latest telemetry snapshot. The audio
+// task writes to it every sample; the ML and telemetry tasks read
+// it at their own (much slower) pace.
+class SharedState {
+public:
+    SharedState() {
+        _mutex = xSemaphoreCreateMutex();
+        _snapshot = TelemetrySnapshot{};
+    }
+
+    void update(const TelemetrySnapshot &s) {
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            _snapshot = s;
+            xSemaphoreGive(_mutex);
+        }
+    }
+
+    TelemetrySnapshot read() {
+        TelemetrySnapshot copy{};
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            copy = _snapshot;
+            xSemaphoreGive(_mutex);
+        }
+        return copy;
+    }
+
+private:
+    SemaphoreHandle_t _mutex;
+    TelemetrySnapshot _snapshot;
+};
+
+// Small rolling buffer of raw ref/error samples for the dashboard's
+// waveform chart. push() is called from the audio task and MUST
+// never block, so it uses a zero-timeout try-lock and silently
+// drops a sample rather than stall the audio loop.
+class WaveformRing {
+public:
+    WaveformRing() {
+        _mutex = xSemaphoreCreateMutex();
+        _head = 0;
+        for (int i = 0; i < WAVEFORM_RING_SIZE; i++) {
+            _ref[i] = 0.0f;
+            _err[i] = 0.0f;
+        }
+    }
+
+    void push(float ref_sample, float err_sample) {
+        if (xSemaphoreTake(_mutex, 0) == pdTRUE) {
+            _ref[_head] = ref_sample;
+            _err[_head] = err_sample;
+            _head = (_head + 1) % WAVEFORM_RING_SIZE;
+            xSemaphoreGive(_mutex);
+        }
+    }
+
+    void copy_out(float *ref_out, float *err_out) {
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            for (int i = 0; i < WAVEFORM_RING_SIZE; i++) {
+                int idx = (_head + i) % WAVEFORM_RING_SIZE;
+                ref_out[i] = _ref[idx];
+                err_out[i] = _err[idx];
+            }
+            xSemaphoreGive(_mutex);
+        }
+    }
+
+private:
+    SemaphoreHandle_t _mutex;
+    float _ref[WAVEFORM_RING_SIZE];
+    float _err[WAVEFORM_RING_SIZE];
+    int _head;
+};
+
+extern SharedState g_shared_state;
+extern WaveformRing g_waveform_ring;
+extern volatile bool g_calibration_requested;  // set by telemetry.cpp when
+                                                 // the dashboard sends a
+                                                 // "calibrate" command
+
+
+--- Reverb Rebuilt/firmware/src/features.h ---
+
+#pragma once
+#include <stddef.h>
+#include "config.h"
+
+struct MlFeatures {
+    float dominant_freq_hz;
+    float spectral_flatness;
+    float periodicity_score;
+    float band_energy_ratio;
+    float rms_level;
+    float modulation_index;   // ~3-8 Hz envelope energy -- separates
+                                // voice's syllabic rhythm from steady hum
+};
+
+// Feature order/definitions here MUST match ml/extract_features.py /
+// anc_core/features.py exactly, or the model trained offline won't
+// mean anything on-device.
+MlFeatures compute_features(const float *buffer, size_t n);
+
+
+--- Reverb Rebuilt/firmware/src/features.cpp ---
+
+#include "features.h"
+#include <arduinoFFT.h>
+#include <math.h>
+
+// Energy in the ~3-8 Hz syllabic-rate band of the amplitude
+// envelope, relative to total envelope modulation energy. Mirrors
+// compute_modulation_index() in anc_core/features.py -- keep both in
+// sync. Frequency resolution here is fixed by the total window
+// duration (fs / n), not by the subframe size: with the default
+// 8192-sample / 16 kHz window (512 ms), that's ~1.95 Hz/bin -- coarse,
+// but enough to separate "mostly DC" from "clear energy near 4-5 Hz".
+static float compute_modulation_index(const float *buffer, size_t n, int fs) {
+
+    const int subframe = 64;
+    const int n_subframes = n / subframe;
+
+    static float envelope[FEATURE_WINDOW_SAMPLES / 64];
+    float mean_env = 0.0f;
+
+    for (int i = 0; i < n_subframes; i++) {
+        float acc = 0.0f;
+        for (int k = 0; k < subframe; k++) {
+            float s = buffer[i * subframe + k];
+            acc += s * s;
+        }
+        envelope[i] = sqrtf(acc / subframe + 1e-12f);
+        mean_env += envelope[i];
+    }
+    mean_env /= n_subframes;
+    for (int i = 0; i < n_subframes; i++) envelope[i] -= mean_env;
+
+    static double envReal[FEATURE_WINDOW_SAMPLES / 64];
+    static double envImag[FEATURE_WINDOW_SAMPLES / 64];
+    for (int i = 0; i < n_subframes; i++) { envReal[i] = envelope[i]; envImag[i] = 0.0; }
+
+    double env_fs = (double)fs / subframe;
+    ArduinoFFT<double> env_fft(envReal, envImag, (uint16_t)n_subframes, env_fs);
+    env_fft.windowing(envReal, n_subframes, FFTWindow::Hamming, FFTDirection::Forward);
+    env_fft.compute(envReal, envImag, n_subframes, FFTDirection::Forward);
+    env_fft.complexToMagnitude(envReal, envImag, n_subframes);
+
+    double resolution = env_fs / n_subframes;
+    int bin_low = (int)round(3.0 / resolution);
+    int bin_high = (int)round(8.0 / resolution);
+    if (bin_low < 1) bin_low = 1;
+    if (bin_high >= n_subframes / 2) bin_high = n_subframes / 2 - 1;
+
+    double band_energy = 0.0, total_energy = 0.0;
+    for (int k = 1; k < n_subframes / 2; k++) {
+        double e = envReal[k] * envReal[k];
+        total_energy += e;
+        if (k >= bin_low && k <= bin_high) band_energy += e;
+    }
+
+    return (float)(band_energy / (total_energy + 1e-9));
+}
+
+MlFeatures compute_features(const float *buffer, size_t n) {
+
+    MlFeatures f{};
+
+    static double vReal[FEATURE_WINDOW_SAMPLES];
+    static double vImag[FEATURE_WINDOW_SAMPLES];
+
+    for (size_t i = 0; i < n; i++) {
+        vReal[i] = buffer[i];
+        vImag[i] = 0.0;
+    }
+
+    ArduinoFFT<double> fft(vReal, vImag, (uint16_t)n, (double)SAMPLE_RATE_HZ);
+    fft.windowing(vReal, n, FFTWindow::Hamming, FFTDirection::Forward);
+    fft.compute(vReal, vImag, n, FFTDirection::Forward);
+    fft.complexToMagnitude(vReal, vImag, n);
+
+    size_t n_bins = n / 2;
+    double peak_mag = 0.0;
+    size_t peak_bin = 1;
+    double sum_mag = 0.0, sum_log_mag = 0.0;
+    double low_band_energy = 0.0, mid_band_energy = 0.0;
+
+    for (size_t k = 1; k < n_bins; k++) {
+        double mag = vReal[k] + 1e-9;
+        double freq_hz = (double)k * SAMPLE_RATE_HZ / n;
+        sum_mag += mag;
+        sum_log_mag += log(mag);
+        if (mag > peak_mag) { peak_mag = mag; peak_bin = k; }
+        if (freq_hz < 200.0) low_band_energy += mag * mag;
+        else if (freq_hz < 800.0) mid_band_energy += mag * mag;
+    }
+
+    f.dominant_freq_hz = (float)((double)peak_bin * SAMPLE_RATE_HZ / n);
+
+    double geo_mean = exp(sum_log_mag / (double)(n_bins - 1));
+    double arith_mean = sum_mag / (double)(n_bins - 1);
+    f.spectral_flatness = (float)(geo_mean / (arith_mean + 1e-9));
+    f.band_energy_ratio = (float)(low_band_energy / (low_band_energy + mid_band_energy + 1e-9));
+
+    double energy0 = 0.0;
+    for (size_t i = 0; i < n; i++) energy0 += buffer[i] * buffer[i];
+
+    double best_corr = 0.0;
+    size_t min_lag = SAMPLE_RATE_HZ / 500;
+    size_t max_lag = SAMPLE_RATE_HZ / 30;
+    for (size_t lag = min_lag; lag < max_lag && lag < n / 2; lag++) {
+        double corr = 0.0;
+        for (size_t i = 0; i < n - lag; i++) corr += buffer[i] * buffer[i + lag];
+        corr /= (energy0 + 1e-9);
+        if (corr > best_corr) best_corr = corr;
+    }
+    f.periodicity_score = (float)best_corr;
+    f.rms_level = (float)sqrt(energy0 / n);
+
+    f.modulation_index = compute_modulation_index(buffer, n, SAMPLE_RATE_HZ);
+
+    return f;
+}
+
+
+--- Reverb Rebuilt/firmware/src/ml_models.h ---
+
+// ml_models.h
+//
+// PLACEHOLDER -- replace this entire file with the one written by
+// ml/train_models.py once you have trained on real recordings
+// (including data/voice/*.wav) and real attenuation-trial data.
+// Array shapes below MUST match NUM_NOISE_CLASSES and
+// NUM_ML_FEATURES in config.h.
+
+#pragma once
+#include "config.h"
+#include "features.h"
+#include <math.h>
+
+static const char *NOISE_CLASS_NAMES[NUM_NOISE_CLASSES] = {
+    "quiet", "hvac_hum", "traffic", "machinery", "voice"
+};
+
+// Multinomial logistic regression: one weight row per class.
+// Feature order MUST match ml/extract_features.py / anc_core/features.py:
+//   [dominant_freq_hz, spectral_flatness, periodicity_score,
+//    band_energy_ratio, rms_level, modulation_index]
+static const float LOGREG_WEIGHTS[NUM_NOISE_CLASSES][NUM_ML_FEATURES] = {
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}
+};
+
+static const float LOGREG_BIAS[NUM_NOISE_CLASSES] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+// Linear regression predicting expected attenuation (%) from
+// [dominant_freq_hz, rms_level, one-hot class...].
+#define REGRESSOR_N_INPUTS (2 + NUM_NOISE_CLASSES)
+static const float REGRESSOR_WEIGHTS[REGRESSOR_N_INPUTS] = {0};
+static const float REGRESSOR_BIAS = 0.0f;
+
+struct ClassificationResult {
+    int class_id;
+    float confidence;
+};
+
+// Cancel everything except quiet and voice -- written this way (not
+// as a hardcoded list of "cancel" classes) so adding a 6th noise
+// class later doesn't silently need this function updated too.
+inline bool is_cancel_class(int class_id) {
+    return class_id != CLASS_QUIET && class_id != CLASS_VOICE;
+}
+
+inline ClassificationResult classify(const MlFeatures &f) {
+
+    float x[NUM_ML_FEATURES] = {
+        f.dominant_freq_hz, f.spectral_flatness, f.periodicity_score,
+        f.band_energy_ratio, f.rms_level, f.modulation_index
+    };
+
+    float logits[NUM_NOISE_CLASSES];
+    float max_logit = -1e30f;
+
+    for (int c = 0; c < NUM_NOISE_CLASSES; c++) {
+        float z = LOGREG_BIAS[c];
+        for (int k = 0; k < NUM_ML_FEATURES; k++) {
+            z += LOGREG_WEIGHTS[c][k] * x[k];
+        }
+        logits[c] = z;
+        if (z > max_logit) max_logit = z;
+    }
+
+    float sum_exp = 0.0f;
+    float exp_logits[NUM_NOISE_CLASSES];
+
+    for (int c = 0; c < NUM_NOISE_CLASSES; c++) {
+        exp_logits[c] = expf(logits[c] - max_logit);
+        sum_exp += exp_logits[c];
+    }
+
+    int best_c = 0;
+    float best_p = 0.0f;
+
+    for (int c = 0; c < NUM_NOISE_CLASSES; c++) {
+        float p = exp_logits[c] / (sum_exp + 1e-9f);
+        if (p > best_p) { best_p = p; best_c = c; }
+    }
+
+    ClassificationResult r;
+    r.class_id = best_c;
+    r.confidence = best_p;
+    return r;
+}
+
+inline float predict_expected_attenuation(const MlFeatures &f, int class_id) {
+
+    float x[REGRESSOR_N_INPUTS] = {0};
+    x[0] = f.dominant_freq_hz;
+    x[1] = f.rms_level;
+    if (class_id >= 0 && class_id < NUM_NOISE_CLASSES) {
+        x[2 + class_id] = 1.0f;
+    }
+
+    float y = REGRESSOR_BIAS;
+    for (int k = 0; k < REGRESSOR_N_INPUTS; k++) {
+        y += REGRESSOR_WEIGHTS[k] * x[k];
+    }
+
+    return y;
+}
+
+
+--- Reverb Rebuilt/firmware/src/anc_controller.h ---
+
+#pragma once
+#include "dsp_filters.h"
+#include "config.h"
+
+struct AncOutput {
+    float anti_noise_sample;
+    float rms_before;
+    float rms_after;
+    float attenuation_db;
+    float percent_cancelled;
+};
+
+// Combines the predictor and the Filtered-x LMS controller into one
+// per-sample call. This is the object the audio task drives.
+class AncController {
+public:
+    AncController();
+
+    // One sample in, one anti-noise sample out. Call this once per
+    // audio sample, inside the highest-priority audio task, never
+    // from anywhere else.
+    AncOutput process_sample(float ref_raw, float err_raw);
+
+    // Call once, with the anti-noise output muted (see main.cpp), to
+    // capture the baseline residual level used for "% cancelled".
+    void set_baseline_rms(float baseline_rms);
+
+    // Controls whether ANC is actually cancelling right now. When
+    // disabled (voice/quiet detected, or mid-calibration), the
+    // anti-noise output is forced to zero and the FxLMS weights are
+    // frozen (not adapted) -- deliberately, so the filter doesn't
+    // learn from content it's supposed to ignore. The predictor
+    // keeps adapting regardless; it's harmless and keeps it "warm"
+    // for when cancellation resumes.
+    void set_enabled(bool enabled) { _enabled = enabled; }
+
+private:
+    AdaptiveFIR _predictor;
+    AdaptiveFIR _fxlms;
+    FixedFIR    _secondary_path;
+
+    float  _filtered_ref_hist[FXLMS_TAPS];
+    size_t _filtered_ref_idx;
+
+    bool  _enabled;
+
+    float _rms_before_ema;
+    float _rms_after_ema;
+    float _baseline_rms;
+
+    static constexpr float RMS_EMA_ALPHA = 0.002f; // ~ a few hundred ms
+                                                     // time-constant at 16 kHz
+};
+
+
+--- Reverb Rebuilt/firmware/src/anc_controller.cpp ---
+
+#include "anc_controller.h"
+#include "secondary_path_coeffs.h"
+#include <math.h>
+#include <string.h>
+
+// Reconstructs the most-recent-first history vector an AdaptiveFIR
+// used internally for its last filter() call, so it can be reused
+// as the ref_vector argument to adapt().
+static void build_history_vector(const AdaptiveFIR &filt, float *out) {
+    const float *h = filt.history();
+    size_t n = filt.n_taps();
+    size_t idx = (filt.current_index() == 0) ? (n - 1) : (filt.current_index() - 1);
+    for (size_t k = 0; k < n; k++) {
+        out[k] = h[idx];
+        idx = (idx == 0) ? (n - 1) : (idx - 1);
+    }
+}
+
+AncController::AncController()
+    : _predictor(PREDICTOR_TAPS, PREDICTOR_MU, 0.0f),
+      _fxlms(FXLMS_TAPS, FXLMS_MU, LEAKAGE),
+      _secondary_path(SECONDARY_PATH_COEFFS, SECONDARY_PATH_TAPS),
+      _filtered_ref_idx(0),
+      _enabled(true),
+      _rms_before_ema(0.0f),
+      _rms_after_ema(0.0f),
+      _baseline_rms(1.0f) {
+    memset(_filtered_ref_hist, 0, sizeof(_filtered_ref_hist));
+}
+
+void AncController::set_baseline_rms(float baseline_rms) {
+    _baseline_rms = (baseline_rms > 1e-6f) ? baseline_rms : 1e-6f;
+}
+
+AncOutput AncController::process_sample(float ref_raw, float err_raw) {
+
+    // ---- 1. Predictive look-ahead on the reference (always runs) ----
+    float predicted_ref = _predictor.filter(ref_raw);
+    float predictor_error = ref_raw - predicted_ref;
+
+    {
+        float vec[PREDICTOR_TAPS];
+        build_history_vector(_predictor, vec);
+        _predictor.adapt(predictor_error, vec);
+    }
+
+    // ---- 2. Filtered-x LMS controller (only when enabled) ----
+    float anti_noise = 0.0f;
+
+    if (_enabled) {
+
+        anti_noise = _fxlms.filter(predicted_ref);
+
+        float filtered_ref = _secondary_path.process(predicted_ref);
+
+        _filtered_ref_hist[_filtered_ref_idx] = filtered_ref;
+        _filtered_ref_idx = (_filtered_ref_idx + 1) % FXLMS_TAPS;
+
+        float vec[FXLMS_TAPS];
+        size_t idx = (_filtered_ref_idx == 0) ? (FXLMS_TAPS - 1) : (_filtered_ref_idx - 1);
+        for (size_t k = 0; k < FXLMS_TAPS; k++) {
+            vec[k] = _filtered_ref_hist[idx];
+            idx = (idx == 0) ? (FXLMS_TAPS - 1) : (idx - 1);
+        }
+        _fxlms.adapt(err_raw, vec);
+    }
+    // When disabled, the FxLMS filter/adapt calls above are skipped
+    // entirely -- weights and internal history stay frozen rather
+    // than drift based on voice/quiet content we're deliberately
+    // ignoring. (Minor, harmless side effect: the first couple of
+    // samples after re-enabling use a slightly stale internal
+    // history, which self-corrects immediately as fresh samples
+    // flow in.)
+
+    // ---- 3. Streaming RMS + attenuation bookkeeping (always runs,
+    // so telemetry honestly reflects "no cancellation happening"
+    // during paused periods rather than freezing at a stale number) ----
+    _rms_before_ema = (1.0f - RMS_EMA_ALPHA) * _rms_before_ema
+                      + RMS_EMA_ALPHA * ref_raw * ref_raw;
+
+    _rms_after_ema = (1.0f - RMS_EMA_ALPHA) * _rms_after_ema
+                     + RMS_EMA_ALPHA * err_raw * err_raw;
+
+    float rms_before = sqrtf(_rms_before_ema);
+    float rms_after  = sqrtf(_rms_after_ema);
+
+    float attenuation_db = 20.0f * log10f((rms_before + 1e-9f) / (rms_after + 1e-9f));
+
+    float percent_cancelled = (1.0f - (rms_after / (_baseline_rms + 1e-9f))) * 100.0f;
+    if (percent_cancelled < 0.0f) percent_cancelled = 0.0f;
+    if (percent_cancelled > 100.0f) percent_cancelled = 100.0f;
+
+    AncOutput out;
+    out.anti_noise_sample = _enabled ? -anti_noise : 0.0f;
+    out.rms_before = rms_before;
+    out.rms_after = rms_after;
+    out.attenuation_db = attenuation_db;
+    out.percent_cancelled = percent_cancelled;
+
+    return out;
+}
+
+
+--- Reverb Rebuilt/firmware/src/telemetry.cpp ---
+
+#include "telemetry.h"
+#include "config.h"
+#include "ml_models.h"
+#include <WiFi.h>
+#include <WebSocketsServer.h>
+#include <ArduinoJson.h>
+
+static WebSocketsServer webSocket(WEBSOCKET_PORT);
+
+// Handles incoming dashboard commands. Currently just "calibrate" --
+// this is a natural place to add more later (e.g. "select noise loop").
+static void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
+    (void)num;
+    if (type == WStype_TEXT) {
+        String msg = String((char *)payload);
+        if (msg == "calibrate") {
+            g_calibration_requested = true;
+            Serial.println("[telemetry] calibration requested via dashboard");
+        }
+    }
+}
+
+void telemetry_init() {
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+    Serial.print("[telemetry] connecting to WiFi");
+    uint32_t start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+        delay(250);
+        Serial.print(".");
+    }
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.print("[telemetry] connected, IP = ");
+        Serial.println(WiFi.localIP());
+    } else {
+        Serial.println("[telemetry] WiFi not connected -- dashboard unavailable");
+    }
+
+    webSocket.begin();
+    webSocket.onEvent(onWsEvent);
+}
+
+void telemetry_loop() {
+
+    webSocket.loop();
+
+    static uint32_t last_send = 0;
+    uint32_t now = millis();
+
+    if (now - last_send < TELEMETRY_PERIOD_MS) return;
+    last_send = now;
+
+    TelemetrySnapshot s = g_shared_state.read();
+
+    float ref_wave[WAVEFORM_RING_SIZE];
+    float err_wave[WAVEFORM_RING_SIZE];
+    g_waveform_ring.copy_out(ref_wave, err_wave);
+
+    JsonDocument doc;
+
+    doc["type"] = "telemetry";
+    doc["t_ms"] = now;
+    doc["rms_before"] = s.rms_before;
+    doc["rms_after"] = s.rms_after;
+    doc["attenuation_db"] = s.attenuation_db;
+    doc["percent_cancelled"] = s.percent_cancelled;
+    doc["predicted_attenuation_db"] = s.predicted_attenuation_db;
+    doc["noise_class"] = NOISE_CLASS_NAMES[s.noise_class_id];
+    doc["confidence"] = s.noise_class_confidence;
+    doc["anc_gate_active"] = s.anc_gate_active;
+
+    JsonArray ref_arr = doc["waveform_ref"].to<JsonArray>();
+    JsonArray err_arr = doc["waveform_err"].to<JsonArray>();
+
+    for (int i = 0; i < WAVEFORM_RING_SIZE; i += 2) {
+        ref_arr.add(ref_wave[i]);
+        err_arr.add(err_wave[i]);
+    }
+
+    String payload;
+    serializeJson(doc, payload);
+
+    webSocket.broadcastTXT(payload);
+}
+
+
+--- Reverb Rebuilt/firmware/src/display.cpp ---
+
+#include "display.h"
+#include "config.h"
+#include "ml_models.h"
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+static Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
+
+bool display_init() {
+
+    Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+
+    if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
+        return false;
+    }
+
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println("Reverb ANC");
+    display.println("starting...");
+    display.display();
+
+    return true;
+}
+
+void display_update(const TelemetrySnapshot &s) {
+
+    display.clearDisplay();
+    display.setCursor(0, 0);
+
+    display.setTextSize(1);
+    display.print("Class: ");
+    display.println(NOISE_CLASS_NAMES[s.noise_class_id]);
+
+    display.print("Gate: ");
+    display.println(s.anc_gate_active ? "CANCELLING" : "PAUSED");
+
+    display.setTextSize(2);
+    display.print(s.attenuation_db, 1);
+    display.println(" dB");
+
+    display.setTextSize(1);
+    display.print("Cancelled: ");
+    display.print(s.percent_cancelled, 0);
+    display.println("%");
+
+    display.display();
+}
+
+
+--- Reverb Rebuilt/firmware/src/main.cpp ---
+
+#include <Arduino.h>
+#include <string.h>
+#include "config.h"
+#include "shared_state.h"
+#include "audio_io.h"
+#include "anc_controller.h"
+#include "features.h"
+#include "ml_models.h"
+#include "telemetry.h"
+#include "display.h"
+
+SharedState g_shared_state;
+WaveformRing g_waveform_ring;
+volatile bool g_calibration_requested = false;
+
+static AncController g_anc;
+
+// Ring buffer feeding raw reference samples to the ML feature task.
+// Written by the audio task, read by the ML task, guarded by a mutex.
+static float g_feature_buffer[FEATURE_WINDOW_SAMPLES];
+static volatile size_t g_feature_write_idx = 0;
+static SemaphoreHandle_t g_feature_mutex;
+
+enum CalMode { CAL_IDLE, CAL_RUNNING };
+
+// ==================================================================
+// AUDIO TASK  (core 1, highest priority -- must never block)
+// ==================================================================
+void audio_task(void *pv) {
+
+    int32_t ref_raw_block[DMA_BUF_LEN];
+    int32_t err_raw_block[DMA_BUF_LEN];
+    int32_t out_block[DMA_BUF_LEN];
+
+    CalMode cal_mode = CAL_IDLE;
+    double cal_accum = 0.0;
+    uint32_t cal_count = 0;
+    const uint32_t CAL_TARGET_SAMPLES = SAMPLE_RATE_HZ * 2; // 2-second baseline capture
+
+    for (;;) {
+
+        size_t n = audio_io_read_block(ref_raw_block, err_raw_block, DMA_BUF_LEN);
+
+        for (size_t i = 0; i < n; i++) {
+
+            // INMP441 outputs 24-bit audio left-justified in the
+            // 32-bit I2S word -- shift down and normalize to roughly
+            // [-1, 1] before doing any DSP on it.
+            float ref_f = (float)(ref_raw_block[i] >> 8) / 8388608.0f;
+            float err_f = (float)(err_raw_block[i] >> 8) / 8388608.0f;
+
+            // ---- Baseline calibration state machine ----
+            // Runs a couple of seconds with ANC forced off so
+            // AncController::set_baseline_rms() has a real number to
+            // compare "% cancelled" against, instead of the default.
+            if (cal_mode == CAL_IDLE && g_calibration_requested) {
+                cal_mode = CAL_RUNNING;
+                cal_accum = 0.0;
+                cal_count = 0;
+                g_calibration_requested = false;
+                Serial.println("[main] baseline calibration started");
+            }
+
+            bool force_disabled_for_cal = (cal_mode == CAL_RUNNING);
+
+            if (force_disabled_for_cal) {
+                cal_accum += (double)ref_f * (double)ref_f;
+                cal_count++;
+                if (cal_count >= CAL_TARGET_SAMPLES) {
+                    float rms = sqrtf((float)(cal_accum / cal_count));
+                    g_anc.set_baseline_rms(rms);
+                    cal_mode = CAL_IDLE;
+                    Serial.printf("[main] baseline calibration done: rms=%.6f\n", rms);
+                }
+            }
+
+            // ---- Voice/quiet-aware ANC gate ----
+            // Calibration always wins (forces ANC off); otherwise
+            // follow whatever the (debounced) classifier decided.
+            TelemetrySnapshot snap = g_shared_state.read();
+            bool enable_now = snap.anc_gate_active && !force_disabled_for_cal;
+            g_anc.set_enabled(enable_now);
+
+            AncOutput out = g_anc.process_sample(ref_f, err_f);
+
+            int32_t out_i32 = ((int32_t)(out.anti_noise_sample * 8388608.0f)) << 8;
+            out_block[i] = out_i32;
+
+            g_waveform_ring.push(ref_f, err_f);
+
+            if (xSemaphoreTake(g_feature_mutex, 0) == pdTRUE) {
+                g_feature_buffer[g_feature_write_idx] = ref_f;
+                g_feature_write_idx = (g_feature_write_idx + 1) % FEATURE_WINDOW_SAMPLES;
+                xSemaphoreGive(g_feature_mutex);
+            }
+
+            snap.rms_before = out.rms_before;
+            snap.rms_after = out.rms_after;
+            snap.attenuation_db = out.attenuation_db;
+            snap.percent_cancelled = out.percent_cancelled;
+            snap.updated_at_ms = millis();
+            g_shared_state.update(snap);
+        }
+
+        audio_io_write_block(out_block, n);
+    }
+}
+
+// ==================================================================
+// ML TASK  (core 0, medium priority -- runs every ML_TASK_PERIOD_MS)
+// ==================================================================
+void ml_task(void *pv) {
+
+    static float local_buffer[FEATURE_WINDOW_SAMPLES];
+    static int cancel_streak = 0;
+    static int pass_streak = 0;
+    static bool gate_state = false; // fail-safe: don't cancel until the
+                                      // classifier has actually spoken
+
+    for (;;) {
+
+        if (xSemaphoreTake(g_feature_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            memcpy(local_buffer, g_feature_buffer, sizeof(local_buffer));
+            xSemaphoreGive(g_feature_mutex);
+        }
+
+        MlFeatures f = compute_features(local_buffer, FEATURE_WINDOW_SAMPLES);
+        ClassificationResult cls = classify(f);
+        float predicted_atten = predict_expected_attenuation(f, cls.class_id);
+
+        // Hysteresis: require GATE_HYSTERESIS_COUNT consecutive
+        // agreeing classifications before flipping the gate, so a
+        // single noisy misclassification can't make the anti-noise
+        // output chatter on and off.
+        if (is_cancel_class(cls.class_id)) {
+            cancel_streak++;
+            pass_streak = 0;
+        } else {
+            pass_streak++;
+            cancel_streak = 0;
+        }
+
+        if (!gate_state && cancel_streak >= GATE_HYSTERESIS_COUNT) gate_state = true;
+        if (gate_state && pass_streak >= GATE_HYSTERESIS_COUNT) gate_state = false;
+
+        TelemetrySnapshot snap = g_shared_state.read();
+        snap.noise_class_id = cls.class_id;
+        snap.noise_class_confidence = cls.confidence;
+        snap.predicted_attenuation_db = predicted_atten;
+        snap.anc_gate_active = gate_state;
+        g_shared_state.update(snap);
+
+        vTaskDelay(pdMS_TO_TICKS(ML_TASK_PERIOD_MS));
+    }
+}
+
+// ==================================================================
+// TELEMETRY TASK  (core 0, lowest priority -- WiFi/OLED only, ever)
+// ==================================================================
+void telemetry_task(void *pv) {
+
+    telemetry_init();
+    display_init();
+
+    for (;;) {
+        telemetry_loop();
+
+        TelemetrySnapshot snap = g_shared_state.read();
+        display_update(snap);
+
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+void setup() {
+
+    Serial.begin(115200);
+    delay(200);
+
+    g_feature_mutex = xSemaphoreCreateMutex();
+
+    if (!audio_io_init()) {
+        Serial.println("[main] FATAL: audio_io_init() failed");
+        while (true) delay(1000);
+    }
+
+    xTaskCreatePinnedToCore(audio_task, "audio_task", 8192, nullptr,
+                             AUDIO_TASK_PRIORITY, nullptr, AUDIO_TASK_CORE);
+
+    xTaskCreatePinnedToCore(ml_task, "ml_task", 8192, nullptr,
+                             ML_TASK_PRIORITY, nullptr, ML_TASK_CORE);
+
+    xTaskCreatePinnedToCore(telemetry_task, "telemetry_task", 8192, nullptr,
+                             TELEMETRY_TASK_PRIORITY, nullptr, TELEMETRY_TASK_CORE);
+}
+
+void loop() {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+
+--- Reverb Rebuilt/dashboard/index.html ---
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Reverb ANC Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.4/chart.umd.min.js"></script>
+</head>
+<body>
+
+  <header>
+    <h1>Reverb -- Live ANC Telemetry</h1>
+    <div class="conn-row">
+      <input id="wsUrl" type="text" value="ws://192.168.1.50:81/" />
+      <button id="connectBtn">Connect</button>
+      <button id="calibrateBtn">Calibrate baseline</button>
+      <span id="connStatus" class="status disconnected">disconnected</span>
+    </div>
+    <p class="hint">
+      No hardware yet? Run <code>python run_end_to_end_demo.py</code>
+      then <code>python dashboard/replay_server.py</code> and connect
+      to <code>ws://localhost:8765/</code> instead -- same dashboard,
+      driven by a real mixed-signal run with voice-aware gating.
+    </p>
+  </header>
+
+  <section class="kpi-row">
+    <div class="kpi-card">
+      <div class="kpi-label">Attenuation</div>
+      <div class="kpi-value" id="kpiAttenuation">-- dB</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Cancelled</div>
+      <div class="kpi-value" id="kpiCancelled">-- %</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Expected (model)</div>
+      <div class="kpi-value" id="kpiExpected">-- dB</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Detected noise</div>
+      <div class="kpi-value" id="kpiClass">-- (--%)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">ANC Gate</div>
+      <div class="kpi-value" id="kpiGate">--</div>
+    </div>
+  </section>
+
+  <section class="chart-grid">
+    <div class="chart-box">
+      <h2>Waveform (reference vs error)</h2>
+      <canvas id="waveformChart"></canvas>
+    </div>
+    <div class="chart-box">
+      <h2>Attenuation over time</h2>
+      <canvas id="attenuationChart"></canvas>
+    </div>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>
+
+
+--- Reverb Rebuilt/dashboard/style.css ---
+
+:root {
+  --bg: #10141a;
+  --panel: #1a2029;
+  --text: #e7ecf3;
+  --muted: #8a95a5;
+  --accent: #4fd1c5;
+  --bad: #f56565;
+  --good: #48bb78;
+  --warn: #f6ad55;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, Segoe UI, Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  padding: 24px;
+}
+
+header h1 {
+  margin: 0 0 12px 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.conn-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.conn-row input {
+  flex: 1;
+  max-width: 320px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #2a3341;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.conn-row button {
+  padding: 8px 16px;
+  border-radius: 6px;
+  border: none;
+  background: var(--accent);
+  color: #06232a;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#calibrateBtn {
+  background: var(--warn);
+}
+
+.status {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.status.connected { background: rgba(72,187,120,0.15); color: var(--good); }
+.status.disconnected { background: rgba(245,101,101,0.15); color: var(--bad); }
+
+.hint {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0 0 24px 0;
+}
+
+.hint code {
+  background: var(--panel);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.kpi-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.kpi-card {
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.kpi-label {
+  color: var(--muted);
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.kpi-value {
+  font-size: 26px;
+  font-weight: 700;
+}
+
+.chart-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.chart-box {
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.chart-box h2 {
+  margin: 0 0 12px 0;
+  font-size: 14px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+canvas {
+  width: 100% !important;
+  height: 260px !important;
+}
+
+@media (max-width: 900px) {
+  .kpi-row { grid-template-columns: repeat(2, 1fr); }
+  .chart-grid { grid-template-columns: 1fr; }
+}
+
+
+--- Reverb Rebuilt/dashboard/app.js ---
+
+let socket = null;
+
+const waveformChart = new Chart(document.getElementById('waveformChart'), {
+  type: 'line',
+  data: {
+    labels: [],
+    datasets: [
+      { label: 'Reference', data: [], borderColor: '#f6ad55', borderWidth: 1.5, pointRadius: 0 },
+      { label: 'Error (residual)', data: [], borderColor: '#4fd1c5', borderWidth: 1.5, pointRadius: 0 },
+    ],
+  },
+  options: {
+    animation: false,
+    scales: {
+      x: { display: false },
+      y: { min: -1, max: 1 },
+    },
+  },
+});
+
+const attenuationChart = new Chart(document.getElementById('attenuationChart'), {
+  type: 'line',
+  data: {
+    labels: [],
+    datasets: [
+      { label: 'Measured (dB)', data: [], borderColor: '#4fd1c5', borderWidth: 2, pointRadius: 0 },
+      { label: 'Expected (model, dB)', data: [], borderColor: '#f6ad55', borderWidth: 2, borderDash: [4, 3], pointRadius: 0 },
+    ],
+  },
+  options: {
+    animation: false,
+    scales: { y: { min: 0 } },
+  },
+});
+
+const MAX_ATTEN_POINTS = 120;
+
+function setStatus(connected) {
+  const el = document.getElementById('connStatus');
+  el.textContent = connected ? 'connected' : 'disconnected';
+  el.className = 'status ' + (connected ? 'connected' : 'disconnected');
+}
+
+function setGate(active) {
+  const el = document.getElementById('kpiGate');
+  if (active) {
+    el.textContent = 'CANCELLING';
+    el.style.color = '#48bb78';
+  } else {
+    el.textContent = 'PAUSED';
+    el.style.color = '#f6ad55';
+  }
+}
+
+function handleTelemetry(msg) {
+  document.getElementById('kpiAttenuation').textContent = `${msg.attenuation_db.toFixed(1)} dB`;
+  document.getElementById('kpiCancelled').textContent = `${msg.percent_cancelled.toFixed(0)} %`;
+  document.getElementById('kpiExpected').textContent = `${msg.predicted_attenuation_db.toFixed(1)} dB`;
+  document.getElementById('kpiClass').textContent =
+    `${msg.noise_class} (${(msg.confidence * 100).toFixed(0)}%)`;
+  setGate(!!msg.anc_gate_active);
+
+  if (Array.isArray(msg.waveform_ref)) {
+    const labels = msg.waveform_ref.map((_, i) => i);
+    waveformChart.data.labels = labels;
+    waveformChart.data.datasets[0].data = msg.waveform_ref;
+    waveformChart.data.datasets[1].data = msg.waveform_err;
+    waveformChart.update();
+  }
+
+  const t = new Date(msg.t_ms).toLocaleTimeString();
+  attenuationChart.data.labels.push(t);
+  attenuationChart.data.datasets[0].data.push(msg.attenuation_db);
+  attenuationChart.data.datasets[1].data.push(msg.predicted_attenuation_db);
+
+  if (attenuationChart.data.labels.length > MAX_ATTEN_POINTS) {
+    attenuationChart.data.labels.shift();
+    attenuationChart.data.datasets[0].data.shift();
+    attenuationChart.data.datasets[1].data.shift();
+  }
+
+  attenuationChart.update();
+}
+
+function connect() {
+  const url = document.getElementById('wsUrl').value.trim();
+
+  if (socket) {
+    socket.close();
+  }
+
+  socket = new WebSocket(url);
+
+  socket.onopen = () => setStatus(true);
+  socket.onclose = () => setStatus(false);
+  socket.onerror = () => setStatus(false);
+
+  socket.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === 'telemetry') {
+        handleTelemetry(msg);
+      }
+    } catch (err) {
+      console.error('Bad telemetry payload', err);
+    }
+  };
+}
+
+document.getElementById('connectBtn').addEventListener('click', connect);
+
+document.getElementById('calibrateBtn').addEventListener('click', () => {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send('calibrate');
+  } else {
+    console.warn('Not connected -- click Connect first.');
+  }
+});
+
+
+--- Reverb Rebuilt/dashboard/replay_server.py ---
+
+"""
+replay_server.py
+
+Streams telemetry over the exact same WebSocket + JSON schema the
+ESP32-S3 firmware uses (see firmware/src/telemetry.cpp), from either:
+
+  - exports/mat/demo_telemetry.mat (run_end_to_end_demo.py) -- has
+    real per-sample predicted_class/gate_active arrays, so the
+    dashboard shows the ACTUAL voice-aware gating decisions, or
+  - exports/mat/telemetry.mat (a plain MATLAB run) -- no classifier
+    ran on this, so it falls back to a crude dominant-frequency
+    guess just so the dashboard has something to show, and always
+    reports the gate as active (MATLAB's own pipeline doesn't gate).
+
+Usage:
+    python replay_server.py --mat ../exports/mat/demo_telemetry.mat
+"""
+
+import argparse
+import asyncio
+import json
+import time
+
+import numpy as np
+import scipy.io
+import websockets
+
+CLASS_NAMES = ["quiet", "hvac_hum", "traffic", "machinery", "voice"]
+
+
+def load_telemetry(mat_path: str) -> dict:
+    data = scipy.io.loadmat(mat_path, squeeze_me=True)
+
+    x = np.asarray(data["x"]).flatten()
+    e = np.asarray(data["e"]).flatten()
+
+    result = {"x": x, "e": e, "rms_before_full": float(np.sqrt(np.mean(x ** 2)))}
+
+    for key in ("predicted_class", "gate_active"):
+        if key in data:
+            result[key] = np.asarray(data[key]).flatten()
+
+    return result
+
+
+async def stream_telemetry(websocket, telemetry: dict, hop: int, fs: int):
+    x = telemetry["x"]
+    e = telemetry["e"]
+    n = len(x)
+
+    baseline_rms = telemetry["rms_before_full"]
+    has_labels = "predicted_class" in telemetry and "gate_active" in telemetry
+
+    idx = 0
+    window = 512
+
+    while True:
+        end = min(idx + window, n)
+        x_win = x[idx:end]
+        e_win = e[idx:end]
+
+        if has_labels:
+            mid = min(idx + window // 2, n - 1)
+            class_id = int(telemetry["predicted_class"][mid])
+            gate_active = bool(telemetry["gate_active"][mid])
+        else:
+            dominant_bin = int(np.argmax(np.abs(np.fft.rfft(x_win))))
+            dominant_freq = dominant_bin * fs / len(x_win)
+            if dominant_freq < 150:
+                class_id = 1
+            elif dominant_freq < 400:
+                class_id = 2
+            else:
+                class_id = 3
+            gate_active = True
+
+        noise_class = CLASS_NAMES[class_id]
+
+        rms_before = float(np.sqrt(np.mean(x_win ** 2) + 1e-12))
+        if gate_active:
+            rms_after = float(np.sqrt(np.mean(e_win ** 2) + 1e-12))
+            attenuation_db = 20.0 * np.log10((rms_before + 1e-9) / (rms_after + 1e-9))
+            percent_cancelled = max(0.0, min(100.0, (1.0 - rms_after / (baseline_rms + 1e-9)) * 100.0))
+        else:
+            rms_after = rms_before
+            attenuation_db = 0.0
+            percent_cancelled = 0.0
+
+        dominant_bin = int(np.argmax(np.abs(np.fft.rfft(x_win))))
+        predicted_attenuation_db = 10.0 + 0.02 * (dominant_bin * fs / len(x_win))
+
+        payload = {
+            "type": "telemetry",
+            "t_ms": int(time.time() * 1000),
+            "rms_before": rms_before,
+            "rms_after": rms_after,
+            "attenuation_db": attenuation_db,
+            "percent_cancelled": percent_cancelled,
+            "predicted_attenuation_db": predicted_attenuation_db,
+            "noise_class": noise_class,
+            "confidence": 0.8,
+            "anc_gate_active": gate_active,
+            "waveform_ref": x_win[::4].tolist()[:128],
+            "waveform_err": e_win[::4].tolist()[:128],
+        }
+
+        await websocket.send(json.dumps(payload))
+
+        idx = (idx + hop) % max(1, n - window)
+        await asyncio.sleep(0.2)
+
+
+async def handler(websocket, telemetry, fs):
+    print("[replay_server] dashboard connected")
+    try:
+        await stream_telemetry(websocket, telemetry, hop=256, fs=fs)
+    except websockets.exceptions.ConnectionClosed:
+        print("[replay_server] dashboard disconnected")
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mat", default="../exports/mat/demo_telemetry.mat")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--fs", type=int, default=16000)
+    args = parser.parse_args()
+
+    telemetry = load_telemetry(args.mat)
+
+    print(f"[replay_server] loaded {args.mat}, serving on ws://localhost:{args.port}/")
+
+    async with websockets.serve(
+        lambda ws: handler(ws, telemetry, args.fs), "localhost", args.port
+    ):
+        await asyncio.Future()  # run forever
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Reverb ANC dashboard</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="chart.umd.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Reverb: live ANC telemetry</h1>
+    <div class="conn-row">
+      <input id="wsUrl" type="text" value="ws://localhost:8765/" />
+      <button id="connectBtn">Connect</button>
+      <button id="calibrateBtn" class="warn">Calibrate baseline</button>
+      <button id="clearFaultBtn" class="bad">Clear fault</button>
+      <span id="connStatus" class="status disconnected">disconnected</span>
+    </div>
+    <p class="hint">
+      Calibrate with the noise source ON: the controller switches itself off for 2 s and measures the
+      un-cancelled level that "Cancelled" is compared against. No hardware yet? Run
+      <code>python run_end_to_end_demo.py</code>, then <code>python dashboard/replay_server.py</code>, and connect to
+      <code>ws://localhost:8765/</code>.
+    </p>
+  </header>
+
+  <section class="kpi-row">
+    <div class="kpi-card"><div class="kpi-label">Attenuation</div><div class="kpi-value" id="kpiAtt">-- dB</div></div>
+    <div class="kpi-card"><div class="kpi-label">Cancelled</div><div class="kpi-value" id="kpiPct">--</div></div>
+    <div class="kpi-card"><div class="kpi-label">Expected (model)</div><div class="kpi-value" id="kpiExp">--</div></div>
+    <div class="kpi-card"><div class="kpi-label">Detected noise</div><div class="kpi-value" id="kpiClass">--</div></div>
+    <div class="kpi-card"><div class="kpi-label">ANC state</div><div class="kpi-value" id="kpiState">--</div></div>
+    <div class="kpi-card"><div class="kpi-label">Audio CPU / block</div><div class="kpi-value" id="kpiCpu">--</div></div>
+  </section>
+
+  <section class="chart-grid">
+    <div class="chart-box"><h2>Waveform (reference vs error)</h2><canvas id="waveformChart"></canvas></div>
+    <div class="chart-box"><h2>Cancelled over time (%)</h2><canvas id="pctChart"></canvas></div>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>
